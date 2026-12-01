@@ -14,7 +14,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
 # terraform if it is on PATH, otherwise tofu
-TF_BIN := env("TF_BIN", `command -v terraform >/dev/null 2>&1 && echo terraform || echo tofu`)
+export TF_BIN := env("TF_BIN", `command -v terraform >/dev/null 2>&1 && echo terraform || echo tofu`)
 TF_PLAN_FILE := env("TF_PLAN_FILE", "tfplan")
 TF_PARALLELISM := env("TF_PARALLELISM", "20")
 
@@ -30,6 +30,15 @@ CONFIRM := env("CONFIRM", "no")
 
 # yes makes `clean` also remove .terraform.lock.hcl
 CLEAN_LOCK := env("CLEAN_LOCK", "no")
+
+# SOPS: auto (decrypt when encrypted files are found), true (required) or false (off)
+export SOPS_DECRYPT := env("SOPS_DECRYPT", "auto")
+
+# Encrypted tfvars passed as -var-file. Empty = auto-detect *.sops.tfvars, *.enc.tfvars (and .tfvars.json)
+export SOPS_VAR_FILES := env("SOPS_VAR_FILES", "")
+
+# Encrypted dotenv. When it exists its values are exported to the binary (like `sops exec-env`)
+export SOPS_DOTENV := env("SOPS_DOTENV", ".env.sops")
 
 # podman if it is on PATH, otherwise docker
 CONTAINER_ENGINE := env("CONTAINER_ENGINE", `command -v podman >/dev/null 2>&1 && echo podman || echo docker`)
@@ -61,6 +70,150 @@ _say_fn := 'say() { if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then printf "%b%s%b\n
 _say := _say_fn + '; say'
 _confirm_fn := 'confirm() { [ "' + CONFIRM + '" = "yes" ] && return 0; printf "%s [y/N] " "$1"; read -r reply || reply=""; case "$reply" in [yY] | [yY][eE][sS]) return 0 ;; esac; echo "Aborted."; exit 1; }'
 _confirm := _confirm_fn + '; confirm'
+
+# SOPS wrapper, shared by every recipe that runs the binary with secrets:
+#   sops_env               expands ~ in SOPS_AGE_KEY_FILE / SOPS_AGE_SSH_PRIVATE_KEY_FILE
+#   sops_prepare [novars]  decrypts the tfvars into a private temp dir (wiped on exit, failures included)
+#                          and fills SOPS_VAR_ARGS; novars only loads SOPS_DOTENV
+#   tf ARGS...             runs TF_BIN ARGS with the SOPS_DOTENV values exported (kept in memory, never on disk)
+# Decrypted values are never printed.
+_sops_fn := _say_fn + '''
+
+    CLEANUP=()
+    trap 'rm -rf "${CLEANUP[@]}"' EXIT
+    trap 'exit 130' INT TERM
+    SOPS_VAR_ARGS=()
+    SOPS_ENV=()
+    SOPS_ACTIVE=false
+    sops_env() {
+        if [ -n "${SOPS_AGE_KEY_FILE:-}" ]; then export SOPS_AGE_KEY_FILE="${SOPS_AGE_KEY_FILE/#\~/$HOME}"; fi
+        if [ -n "${SOPS_AGE_SSH_PRIVATE_KEY_FILE:-}" ]; then export SOPS_AGE_SSH_PRIVATE_KEY_FILE="${SOPS_AGE_SSH_PRIVATE_KEY_FILE/#\~/$HOME}"; fi
+    }
+    sops_is_encrypted() { grep -Eq '"sops"[[:space:]]*:|^sops:|^sops_version=' "$1" 2>/dev/null; }
+    sops_type_flags() {
+        # dotenv files are detected by extension, which .env.sops does not have
+        case "$(basename "$1")" in
+            *.env | .env.sops | *.env.sops | "$(basename "$SOPS_DOTENV")") echo "--input-type dotenv --output-type dotenv" ;;
+        esac
+    }
+    sops_decrypt_file() {
+        # shellcheck disable=SC2046
+        if grep -q '^sops_version=' "$1" 2>/dev/null || [ ! -f "$1" ]; then
+            sops decrypt $(sops_type_flags "$1") "$1"
+        else
+            sops decrypt "$1"
+        fi
+    }
+    sops_load_dotenv() {
+        local out line key val
+        out=$(sops_decrypt_file "$SOPS_DOTENV") || return 1
+        while IFS= read -r line; do
+            line="${line#export }"
+            case "$line" in '' | '#'*) continue ;; esac
+            key="${line%%=*}"
+            val="${line#*=}"
+            [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+            if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
+            SOPS_ENV+=("$key=$val")
+        done < <(printf '%s\n' "$out")
+    }
+    sops_detect() {
+        local f
+        if [ -n "$SOPS_VAR_FILES" ]; then
+            for f in $SOPS_VAR_FILES; do echo "$f"; done
+            return 0
+        fi
+        for f in *.sops.tfvars *.enc.tfvars *.sops.tfvars.json *.enc.tfvars.json; do
+            if [ -f "$f" ] && sops_is_encrypted "$f"; then echo "$f"; fi
+        done
+    }
+    sops_fail() {
+        if [ "$SOPS_DECRYPT" = "true" ]; then
+            say '\033[0;31m' "SOPS: $1" >&2
+            exit 1
+        fi
+        say '\033[0;33m' "SOPS: $1, continuing without it (SOPS_DECRYPT=auto)" >&2
+    }
+    sops_prepare() {
+        sops_env
+        [ "$SOPS_DECRYPT" = "false" ] && return 0
+        local files=() f name tmp i=0
+        if [ "${1:-}" != "novars" ]; then mapfile -t files < <(sops_detect); fi
+        if [ "${#files[@]}" -eq 0 ] && [ ! -f "$SOPS_DOTENV" ]; then
+            if [ "$SOPS_DECRYPT" = "true" ] && [ "${1:-}" != "novars" ]; then sops_fail "SOPS_DECRYPT=true but no encrypted tfvars or $SOPS_DOTENV found"; fi
+            return 0
+        fi
+        if ! command -v sops >/dev/null 2>&1; then
+            sops_fail "sops is not installed, cannot decrypt ${files[*]:-} $([ -f "$SOPS_DOTENV" ] && echo "$SOPS_DOTENV")"
+            return 0
+        fi
+        if [ "${#files[@]}" -gt 0 ]; then
+            if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+                tmp=$(mktemp -d "$XDG_RUNTIME_DIR/xxjust-sops.XXXXXX")
+            else
+                tmp=$(mktemp -d)
+            fi
+            chmod 700 "$tmp"
+            CLEANUP+=("$tmp")
+            for f in "${files[@]}"; do
+                i=$((i + 1))
+                name=$(basename "$f")
+                name="${name/.sops.tfvars/.tfvars}"
+                name="${name/.enc.tfvars/.tfvars}"
+                if [ ! -f "$f" ]; then
+                    sops_fail "$f does not exist"
+                    continue
+                fi
+                if (umask 077 && sops_decrypt_file "$f" >"$tmp/$i-$name"); then
+                    SOPS_VAR_ARGS+=("-var-file=$tmp/$i-$name")
+                    SOPS_ACTIVE=true
+                else
+                    rm -f "$tmp/$i-$name"
+                    sops_fail "could not decrypt $f with the current key (check SOPS_AGE_KEY_FILE, SOPS_AGE_KEY or KMS access)"
+                fi
+            done
+        fi
+        if [ -f "$SOPS_DOTENV" ]; then
+            if sops_load_dotenv; then
+                SOPS_ACTIVE=true
+            else
+                sops_fail "could not decrypt $SOPS_DOTENV with the current key"
+            fi
+        fi
+    }
+    tf() {
+        if [ "${#SOPS_ENV[@]}" -gt 0 ]; then
+            (
+                for kv in "${SOPS_ENV[@]}"; do export "${kv?}"; done
+                exec "$TF_BIN" "$@"
+            )
+        else
+            "$TF_BIN" "$@"
+        fi
+    }
+    tf_fmt() {
+        # fmt -recursive, except that SOPS-encrypted *.tfvars would not parse, so list the files instead
+        local f skip=false files=()
+        while IFS= read -r -d '' f; do
+            if sops_is_encrypted "$f"; then skip=true; fi
+        done < <(find . -type d -name '.*' ! -name . -prune -o -type f -name '*.tfvars' -print0)
+        if [ "$skip" = false ]; then
+            "$TF_BIN" fmt -recursive "$@"
+            return
+        fi
+        local names=(-name '*.tf' -o -name '*.tfvars' -o -name '*.tftest.hcl')
+        case "$(basename "$TF_BIN")" in *tofu*) names+=(-o -name '*.tofu' -o -name '*.tofutest.hcl') ;; esac
+        while IFS= read -r -d '' f; do
+            sops_is_encrypted "$f" || files+=("$f")
+        done < <(find . -type d -name '.*' ! -name . -prune -o -type f \( "${names[@]}" \) -print0)
+        if [ "${#files[@]}" -gt 0 ]; then "$TF_BIN" fmt "$@" "${files[@]}"; fi
+    }
+    sops_plan_warning() {
+        if [ "$SOPS_ACTIVE" = true ]; then
+            say '\033[0;33m' "Note: $1 holds the decrypted secrets in plain text. Never commit it; 'just clean' removes it."
+        fi
+    }
+'''
 
 # List all recipes
 [default]
@@ -102,23 +255,33 @@ validate:
     @{{ _say }} '{{ YELLOW }}' "Validating configuration with {{ TF_BIN }}..."
     {{ TF_BIN }} validate
 
-# Format all files recursively
+# Format all files recursively (skips SOPS-encrypted tfvars)
 [group('Core')]
 fmt:
-    @{{ _say }} '{{ YELLOW }}' "Formatting with {{ TF_BIN }}..."
-    {{ TF_BIN }} fmt -recursive
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    say '{{ YELLOW }}' "Formatting with {{ TF_BIN }}..."
+    tf_fmt
 
 # Check formatting without changing files (for CI)
 [group('Core')]
 fmt-check:
-    @{{ _say }} '{{ YELLOW }}' "Checking formatting with {{ TF_BIN }}..."
-    {{ TF_BIN }} fmt -check -recursive -diff
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    say '{{ YELLOW }}' "Checking formatting with {{ TF_BIN }}..."
+    tf_fmt -check -diff
 
 # Run the native test framework (*.tftest.hcl)
 [group('Core')]
 test:
-    @{{ _say }} '{{ YELLOW }}' "Running {{ TF_BIN }} test..."
-    {{ TF_BIN }} test
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    say '{{ YELLOW }}' "Running {{ TF_BIN }} test..."
+    tf test "${SOPS_VAR_ARGS[@]}"
 
 # Show the justfile and binary versions
 [group('Core')]
@@ -155,7 +318,15 @@ req:
         say '{{ RED }}' "missing: {{ CONTAINER_ENGINE }} (needed by lint, scans, docs, rover, cost)"
         fail=1
     fi
-    for tool in fzf dot tfk8s aws gcloud az; do
+    if [ "$SOPS_DECRYPT" = "true" ]; then
+        if command -v sops >/dev/null 2>&1; then
+            say '{{ GREEN }}' "ok: sops (required by SOPS_DECRYPT=true)"
+        else
+            say '{{ RED }}' "missing: sops (required by SOPS_DECRYPT=true)"
+            fail=1
+        fi
+    fi
+    for tool in fzf dot tfk8s sops age aws gcloud az; do
         if command -v "$tool" >/dev/null 2>&1; then
             say '{{ GREEN }}' "found (optional): $tool"
         else
@@ -171,23 +342,31 @@ req:
 # Plan into the plan file for review, then run `apply`
 [group('Plan & Apply')]
 plan: init fmt
-    @{{ _say }} '{{ YELLOW }}' "Planning with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
-    {{ TF_BIN }} plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
-    @{{ _say }} '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    say '{{ YELLOW }}' "Planning with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
+    tf plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
+    sops_plan_warning "{{ TF_PLAN_FILE }}"
+    say '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
 
 # Apply the saved plan if there is one, otherwise run an interactive apply
 [group('Plan & Apply')]
 apply: init
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ _say_fn }}
+    {{ _sops_fn }}
     if [ -f "{{ TF_PLAN_FILE }}" ]; then
+        # The saved plan already holds the variable values, and -var-file is rejected with a plan file.
+        sops_prepare novars
+        CLEANUP+=("{{ TF_PLAN_FILE }}")
         say '{{ GREEN }}' "Applying saved plan {{ TF_PLAN_FILE }} with {{ TF_BIN }}..."
-        trap 'rm -f "{{ TF_PLAN_FILE }}"' EXIT
-        {{ TF_BIN }} apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "{{ TF_PLAN_FILE }}"
+        tf apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "{{ TF_PLAN_FILE }}"
     else
+        sops_prepare
         say '{{ YELLOW }}' "No saved plan ({{ TF_PLAN_FILE }}), running an interactive {{ TF_BIN }} apply..."
-        {{ TF_BIN }} apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }}
+        tf apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }} "${SOPS_VAR_ARGS[@]}"
     fi
 
 # Plan only the given addresses into the plan file: just tplan ADDR...
@@ -195,11 +374,13 @@ apply: init
 tplan +ADDR: init
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ _say_fn }}
+    {{ _sops_fn }}
+    sops_prepare
     say '{{ YELLOW }}' "Warning: -target also pulls in everything the targets depend on."
     targets=()
     for addr in "$@"; do targets+=("-target=$addr"); done
-    {{ TF_BIN }} plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${targets[@]}"
+    tf plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}" "${targets[@]}"
+    sops_plan_warning "{{ TF_PLAN_FILE }}"
     say '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
 
 # Interactive apply of only the given addresses: just tapply ADDR...
@@ -207,30 +388,44 @@ tplan +ADDR: init
 tapply +ADDR: init
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ _say_fn }}
+    {{ _sops_fn }}
+    sops_prepare
     say '{{ YELLOW }}' "Warning: -target also pulls in everything the targets depend on."
     targets=()
     for addr in "$@"; do targets+=("-target=$addr"); done
-    {{ TF_BIN }} apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }} "${targets[@]}"
+    tf apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }} "${SOPS_VAR_ARGS[@]}" "${targets[@]}"
 
 # Plan the destruction of everything into the plan file
 [group('Plan & Apply')]
 plan-destroy: init
-    @{{ _say }} '{{ YELLOW }}' "Planning destroy with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
-    {{ TF_BIN }} plan -destroy -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
-    @{{ _say }} '{{ GREEN }}' "Review the plan above, then run 'just apply' to destroy."
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    say '{{ YELLOW }}' "Planning destroy with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
+    tf plan -destroy -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
+    sops_plan_warning "{{ TF_PLAN_FILE }}"
+    say '{{ GREEN }}' "Review the plan above, then run 'just apply' to destroy."
 
 # Interactive destroy of everything
 [group('Plan & Apply')]
 destroy: init
-    @{{ _say }} '{{ RED }}' "Destroying resources with {{ TF_BIN }}..."
-    {{ TF_BIN }} destroy -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    say '{{ RED }}' "Destroying resources with {{ TF_BIN }}..."
+    tf destroy -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }} "${SOPS_VAR_ARGS[@]}"
 
 # Sync state with real infrastructure (interactive apply -refresh-only)
 [group('Plan & Apply')]
 refresh: init
-    @{{ _say }} '{{ YELLOW }}' "Refreshing state with {{ TF_BIN }} apply -refresh-only..."
-    {{ TF_BIN }} apply -refresh-only -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    say '{{ YELLOW }}' "Refreshing state with {{ TF_BIN }} apply -refresh-only..."
+    tf apply -refresh-only -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
 
 # init, fmt, validate and plan. Never applies.
 [group('Plan & Apply')]
@@ -303,7 +498,11 @@ mvstate SRC DST:
 # Import existing infrastructure: just import ADDR ID
 [group('State')]
 import ADDR ID:
-    {{ TF_BIN }} import {{ quote(ADDR) }} {{ quote(ID) }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    tf import "${SOPS_VAR_ARGS[@]}" "$1" "$2"
 
 # Mark resources for replacement on the next apply: just taint ADDR...
 [group('State')]
@@ -427,7 +626,11 @@ info:
 # Open the interactive console
 [group('Inspect')]
 console:
-    {{ TF_BIN }} console
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_prepare
+    tf console "${SOPS_VAR_ARGS[@]}"
 
 # Render the dependency graph to graph.svg (needs graphviz)
 [group('Inspect')]
@@ -507,11 +710,13 @@ docs:
 rover: init
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ _say_fn }}
+    {{ _sops_fn }}
+    sops_prepare
     tmp_plan="rover.tfplan"
-    trap 'rm -f "$tmp_plan"' EXIT
-    {{ TF_BIN }} plan -out="$tmp_plan" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
-    {{ TF_BIN }} show -json "$tmp_plan" >plan.json
+    CLEANUP+=("$tmp_plan")
+    tf plan -out="$tmp_plan" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
+    tf show -json "$tmp_plan" >plan.json
+    sops_plan_warning plan.json
     say '{{ GREEN }}' "Rover will be on http://localhost:9000 (Ctrl+C to stop)"
     if command -v xdg-open >/dev/null 2>&1; then (sleep 3 && xdg-open http://localhost:9000 >/dev/null 2>&1) & fi
     {{ _RUN }} -p 9000:9000 -v "$PWD/plan.json:/src/plan.json:ro" {{ ROVER_IMAGE }} -planJSONPath=/src/plan.json
@@ -528,6 +733,112 @@ cost:
     {{ _RUN }} -e INFRACOST_API_KEY "${cfg[@]}" -v "$PWD:/src:ro" {{ INFRACOST_IMAGE }} breakdown --path /src --show-skipped
 
 alias infracost := cost
+
+##########
+# Secrets (SOPS)
+##########
+
+# List detected encrypted files and whether the current key can decrypt them
+[group('Secrets (SOPS)')]
+sops-files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    mapfile -t files < <(sops_detect)
+    if [ -f "$SOPS_DOTENV" ]; then files+=("$SOPS_DOTENV"); fi
+    if [ "${#files[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "No encrypted tfvars or $SOPS_DOTENV found."
+        exit 0
+    fi
+    have_sops=false
+    if command -v sops >/dev/null 2>&1; then have_sops=true; fi
+    for f in "${files[@]}"; do
+        if [ "$have_sops" = false ]; then
+            say '{{ YELLOW }}' "$f: sops is not installed"
+        elif sops_decrypt_file "$f" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "$f: ok"
+        else
+            say '{{ RED }}' "$f: cannot decrypt with the current key"
+        fi
+    done
+
+# Fail if sops is missing or any detected file cannot be decrypted
+[group('Secrets (SOPS)')]
+sops-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    command -v sops >/dev/null 2>&1 || { say '{{ RED }}' "sops is not installed: https://github.com/getsops/sops" >&2; exit 1; }
+    mapfile -t files < <(sops_detect)
+    if [ -f "$SOPS_DOTENV" ]; then files+=("$SOPS_DOTENV"); fi
+    if [ "${#files[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "No encrypted files found."
+        exit 0
+    fi
+    fail=0
+    for f in "${files[@]}"; do
+        if sops_decrypt_file "$f" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "ok: $f"
+        else
+            say '{{ RED }}' "cannot decrypt: $f" >&2
+            fail=1
+        fi
+    done
+    exit "$fail"
+
+# Edit an encrypted file in $EDITOR: just sops-edit FILE
+[group('Secrets (SOPS)')]
+sops-edit FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    # shellcheck disable=SC2046
+    sops edit $(sops_type_flags "$1") "$1"
+
+# Encrypt a file in place with the .sops.yaml creation rules: just sops-encrypt FILE
+[group('Secrets (SOPS)')]
+sops-encrypt FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    f="$1"
+    [ -f "$f" ] || { say '{{ RED }}' "$f does not exist" >&2; exit 1; }
+    if sops_is_encrypted "$f"; then
+        say '{{ RED }}' "$f is already encrypted, use 'just sops-edit $f'" >&2
+        exit 1
+    fi
+    has_rules=false
+    dir=$(cd "$(dirname "$f")" && pwd)
+    while :; do
+        if [ -f "$dir/.sops.yaml" ] || [ -f "$dir/.sops.yml" ]; then
+            has_rules=true
+            break
+        fi
+        [ "$dir" = "/" ] && break
+        dir=$(dirname "$dir")
+    done
+    if [ "$has_rules" = false ] && [ -z "${SOPS_AGE_RECIPIENTS:-}${SOPS_PGP_FP:-}${SOPS_KMS_ARN:-}${SOPS_GCP_KMS_IDS:-}${SOPS_AZURE_KEYVAULT_URLS:-}${SOPS_HC_VAULT_URIS:-}" ]; then
+        say '{{ RED }}' "No .sops.yaml creation rules found and no key set (e.g. SOPS_AGE_RECIPIENTS). See https://getsops.io/docs/#using-sopsyaml-conf-to-select-kms-pgp-and-age-for-new-files" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2046
+    sops encrypt $(sops_type_flags "$f") -i "$f"
+    say '{{ GREEN }}' "Encrypted $f"
+
+# Print a decrypted file to stdout, never to disk: just sops-decrypt FILE
+[group('Secrets (SOPS)')]
+sops-decrypt FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    {{ _confirm_fn }}
+    sops_env
+    confirm "Print the decrypted contents of $1 to the terminal?"
+    sops_decrypt_file "$1"
 
 ##########
 # Maintenance
