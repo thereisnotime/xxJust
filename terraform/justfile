@@ -1,356 +1,588 @@
 #########################################
-# TINT - Terraform Justfile
+# TINT - Terraform / OpenTofu Justfile
+# https://github.com/thereisnotime/xxJust
 #########################################
 
-# Define live updates
-JUST_REPOSITORY := "https://raw.githubusercontent.com/thereisnotime/xxJust/master/terraform/justfile"
-JUST_VERSION := "1.0"
+# Live updates (see `just update-self`)
+JUST_REPOSITORY := env("JUST_REPOSITORY", "https://raw.githubusercontent.com/thereisnotime/xxJust/master/terraform/justfile")
+JUST_VERSION := "2.0.0"
 
-# Define variables
-TF_MORE_ARGS := "-compact-warnings"
-TF_AUTO_APPLY := "-auto-approve"
-TF_PARALLELISM := "20"
+# Load .env if it exists. Every variable below can be overridden from the
+# environment, from .env or on the command line (`just TF_BIN=tofu plan`).
+set dotenv-load
+set shell := ["bash", "-euo", "pipefail", "-c"]
+set positional-arguments
 
-# Define colors
-COLOR_DEFAULT := '\033[0m'
-COLOR_GREEN := '\033[0;32m'
-COLOR_YELLOW := '\033[0;33m'
+# terraform if it is on PATH, otherwise tofu
+TF_BIN := env("TF_BIN", `command -v terraform >/dev/null 2>&1 && echo terraform || echo tofu`)
+TF_PLAN_FILE := env("TF_PLAN_FILE", "tfplan")
+TF_PARALLELISM := env("TF_PARALLELISM", "20")
 
-# Load .env file if it exists
-set dotenv-load := true
+# Only passed to commands that accept it with both binaries (plan, apply, destroy, refresh-only)
+TF_MORE_ARGS := env("TF_MORE_ARGS", "-compact-warnings")
 
-# Default recipe - show help
-default: help
+# true adds -auto-approve to apply/tapply/destroy. Meant for CI, never the default.
+TF_AUTO_APPROVE := env("TF_AUTO_APPROVE", "false")
+TF_LOCK_PLATFORMS := env("TF_LOCK_PLATFORMS", "linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64")
 
-# Show available recipes
-help:
-    @printf "{{COLOR_GREEN}}Available recipes:{{COLOR_DEFAULT}}\n\
-        {{COLOR_YELLOW}}init{{COLOR_DEFAULT}}        Initialize Terraform\n\
-        {{COLOR_YELLOW}}validate{{COLOR_DEFAULT}}    Validate Terraform configuration\n\
-        {{COLOR_YELLOW}}fmt{{COLOR_DEFAULT}}         Format Terraform configuration\n\
-        {{COLOR_YELLOW}}plan{{COLOR_DEFAULT}}        Generate Terraform plan\n\
-        {{COLOR_YELLOW}}apply{{COLOR_DEFAULT}}       Apply Terraform changes\n\
-        {{COLOR_YELLOW}}tapply{{COLOR_DEFAULT}}      Apply Terraform changes for a specific target\n\
-        {{COLOR_YELLOW}}destroy{{COLOR_DEFAULT}}     Destroy Terraform resources\n\
-        {{COLOR_YELLOW}}taint{{COLOR_DEFAULT}}       Taint Terraform resources\n\
-        {{COLOR_YELLOW}}taintm{{COLOR_DEFAULT}}      Taint whole Terraform module\n\
-        {{COLOR_YELLOW}}taintfzf{{COLOR_DEFAULT}}    Taint Terraform resources with fzf\n\
-        {{COLOR_YELLOW}}untaintm{{COLOR_DEFAULT}}    Untaint whole Terraform module\n\
-        {{COLOR_YELLOW}}untaint{{COLOR_DEFAULT}}     Untaint Terraform resources\n\
-        {{COLOR_YELLOW}}untaintfzf{{COLOR_DEFAULT}}  Untaint Terraform resources with fzf\n\
-        {{COLOR_YELLOW}}console{{COLOR_DEFAULT}}     Open Terraform console\n\
-        {{COLOR_YELLOW}}clean{{COLOR_DEFAULT}}       Clean up Terraform artifacts\n\
-        {{COLOR_YELLOW}}graph{{COLOR_DEFAULT}}       Generates graph of all dependencies from the plan\n\
-        {{COLOR_YELLOW}}rover{{COLOR_DEFAULT}}       Render graph from plan and visualize in Rover\n\
-        {{COLOR_YELLOW}}blastradius{{COLOR_DEFAULT}} Render graph from plan and visualize in Blast Radius\n\
-        {{COLOR_YELLOW}}docs{{COLOR_DEFAULT}}        Generates documentation (README.md) for the modules\n\
-        {{COLOR_YELLOW}}cost{{COLOR_DEFAULT}}        Calculate estimated infrastructure costs\n\
-        {{COLOR_YELLOW}}tfsec{{COLOR_DEFAULT}}       Run tfsec to check for security issues\n\
-        {{COLOR_YELLOW}}semgrep{{COLOR_DEFAULT}}     Run semgrep to check for security issues on the current folder (FAST)\n\
-        {{COLOR_YELLOW}}kics{{COLOR_DEFAULT}}        Runs KICS to perform SAST on the code\n\
-        {{COLOR_YELLOW}}providers{{COLOR_DEFAULT}}   Lists TF providers and their module dependencies (FAST)\n\
-        {{COLOR_YELLOW}}megalint{{COLOR_DEFAULT}}    Run Mega Linter on the whole repo (SLOW)\n\
-        {{COLOR_YELLOW}}info{{COLOR_DEFAULT}}        Shows providers, output, state and more\n\
-        {{COLOR_YELLOW}}statepull{{COLOR_DEFAULT}}   Prints the current tfstate even if it is remote\n\
-        {{COLOR_YELLOW}}statepush{{COLOR_DEFAULT}}   Does terraform state push from a local file to the remote backend\n\
-        {{COLOR_YELLOW}}statebackup{{COLOR_DEFAULT}} Downloads the remote state into a local file as default_[timestamp].tfstate\n\
-        {{COLOR_YELLOW}}tfk8s{{COLOR_DEFAULT}}       Converts K8s yaml 'input.yaml' to Terraform resource 'converted.tf'\n\
-        {{COLOR_YELLOW}}req{{COLOR_DEFAULT}}         Checks local dependency requirements\n\
-        {{COLOR_YELLOW}}refresh{{COLOR_DEFAULT}}     Performs terraform refresh\n\
-        {{COLOR_YELLOW}}rmstate{{COLOR_DEFAULT}}     Deletes the remote state. Use with caution!\n\
-        {{COLOR_YELLOW}}rmstateall{{COLOR_DEFAULT}}  Deletes all of the remote state. Use with caution!\n\
-        {{COLOR_YELLOW}}mvstate{{COLOR_DEFAULT}}     Moves resource between states. Use with caution!\n\
-        {{COLOR_YELLOW}}upgrade{{COLOR_DEFAULT}}     Performs terraform init -upgrade\n\
-        {{COLOR_YELLOW}}migrate{{COLOR_DEFAULT}}     Performs terraform init -migrate-state\n\
-        {{COLOR_YELLOW}}unlock{{COLOR_DEFAULT}}      Unlocks the Terraform state\n\
-        {{COLOR_YELLOW}}import{{COLOR_DEFAULT}}      Import existing infrastructure into Terraform\n\
-        {{COLOR_YELLOW}}update-self{{COLOR_DEFAULT}} Updates justfile to latest\n"
+# yes skips the confirmation prompt of dangerous recipes
+CONFIRM := env("CONFIRM", "no")
 
-# Update justfile to latest version
-update-self:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo "Fetching current and new JUST_VERSION..."
-    curl --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' --silent -o "justfile.new" "{{JUST_REPOSITORY}}"
-    CURRENT_VERSION_DOT=$(grep '^JUST_VERSION := ' "justfile" | sed 's/.*:= *"\(.*\)"/\1/')
-    CURRENT_VERSION=$(echo "$CURRENT_VERSION_DOT" | tr -d '.')
-    NEW_VERSION_DOT=$(grep '^JUST_VERSION := ' "justfile.new" | sed 's/.*:= *"\(.*\)"/\1/')
-    NEW_VERSION=$(echo "$NEW_VERSION_DOT" | tr -d '.')
-    echo -e "Current JUST_VERSION is \033[0;33m${CURRENT_VERSION_DOT}\033[0m"
-    echo -e "New JUST_VERSION is \033[0;32m${NEW_VERSION_DOT}\033[0m"
-    IS_NEWER=$(awk "BEGIN {print ($CURRENT_VERSION < $NEW_VERSION)}")
-    if [ "$IS_NEWER" -eq 1 ]; then
-        echo -e "\033[0;33mUpdating justfile... \033[0;32mDone!\033[0m"
-        mv "justfile.new" "justfile"
-    else
-        echo -e "Current version is \033[0;32mup-to-date\033[0m. No need for update."
-        rm "justfile.new"
-    fi
+# yes makes `clean` also remove .terraform.lock.hcl
+CLEAN_LOCK := env("CLEAN_LOCK", "no")
 
-# Initialize Terraform
+# podman if it is on PATH, otherwise docker
+CONTAINER_ENGINE := env("CONTAINER_ENGINE", `command -v podman >/dev/null 2>&1 && echo podman || echo docker`)
+
+# Tool images, bump them here
+TFLINT_IMAGE := env("TFLINT_IMAGE", "ghcr.io/terraform-linters/tflint:v0.66.0")
+TRIVY_IMAGE := env("TRIVY_IMAGE", "docker.io/aquasec/trivy:0.77.0")
+CHECKOV_IMAGE := env("CHECKOV_IMAGE", "docker.io/bridgecrew/checkov:3")
+KICS_IMAGE := env("KICS_IMAGE", "docker.io/checkmarx/kics:v2.2.1")
+SEMGREP_IMAGE := env("SEMGREP_IMAGE", "docker.io/semgrep/semgrep:1.187.0")
+MEGALINTER_IMAGE := env("MEGALINTER_IMAGE", "ghcr.io/oxsecurity/megalinter-terraform:v10")
+TFDOCS_IMAGE := env("TFDOCS_IMAGE", "quay.io/terraform-docs/terraform-docs:0.25.1")
+ROVER_IMAGE := env("ROVER_IMAGE", "docker.io/im2nguyen/rover:v0.3.3")
+INFRACOST_IMAGE := env("INFRACOST_IMAGE", "docker.io/infracost/infracost:0.10")
+
+# Colors. They are dropped at print time when NO_COLOR is set or stdout is not a terminal.
+GREEN := '\033[0;32m'
+YELLOW := '\033[0;33m'
+RED := '\033[0;31m'
+DEFAULT := '\033[0m'
+
+# Internal helpers
+_AUTO_APPROVE := if TF_AUTO_APPROVE == "true" { "-auto-approve" } else { "" }
+_RUN := CONTAINER_ENGINE + " run --rm --security-opt label=disable"
+
+# docker runs tools as root, so files they write would end up owned by root. Rootless podman maps root to you.
+_USER := if CONTAINER_ENGINE =~ 'podman' { "" } else { "-u $(id -u):$(id -g)" }
+_say_fn := 'say() { if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then printf "%b%s%b\n" "$1" "$2" "' + DEFAULT + '"; else printf "%s\n" "$2"; fi; }'
+_say := _say_fn + '; say'
+_confirm_fn := 'confirm() { [ "' + CONFIRM + '" = "yes" ] && return 0; printf "%s [y/N] " "$1"; read -r reply || reply=""; case "$reply" in [yY] | [yY][eE][sS]) return 0 ;; esac; echo "Aborted."; exit 1; }'
+_confirm := _confirm_fn + '; confirm'
+
+# List all recipes
+[default]
+[private]
+default:
+    @{{ just_executable() }} --justfile "{{ justfile() }}" --list --unsorted
+
+##########
+# Core
+##########
+
+# Initialize the working directory
+[group('Core')]
 init:
-    @echo -e "{{COLOR_GREEN}}Initializing Terraform...{{COLOR_DEFAULT}}"
-    terraform init {{TF_MORE_ARGS}}
+    @{{ _say }} '{{ GREEN }}' "Initializing with {{ TF_BIN }}..."
+    {{ TF_BIN }} init
 
-# Perform terraform init -migrate-state
+# Initialize and upgrade providers and modules (init -upgrade)
+[group('Core')]
+upgrade:
+    @{{ _say }} '{{ GREEN }}' "Upgrading providers and modules with {{ TF_BIN }}..."
+    {{ TF_BIN }} init -upgrade
+
+# Migrate state to a changed backend (init -migrate-state)
+[group('Core')]
 migrate:
-    @echo -e "{{COLOR_GREEN}}Initializing Terraform...{{COLOR_DEFAULT}}"
-    terraform init -migrate-state
+    @{{ _say }} '{{ GREEN }}' "Migrating state with {{ TF_BIN }}..."
+    {{ TF_BIN }} init -migrate-state
 
-# Validate Terraform configuration
+# Reinitialize the backend ignoring saved config (init -reconfigure)
+[group('Core')]
+reconfigure:
+    @{{ _say }} '{{ GREEN }}' "Reconfiguring backend with {{ TF_BIN }}..."
+    {{ TF_BIN }} init -reconfigure
+
+# Validate the configuration
+[group('Core')]
 validate:
-    @echo -e "{{COLOR_YELLOW}}Validating Terraform configuration...{{COLOR_DEFAULT}}"
-    terraform validate {{TF_MORE_ARGS}}
+    @{{ _say }} '{{ YELLOW }}' "Validating configuration with {{ TF_BIN }}..."
+    {{ TF_BIN }} validate
 
-# Format Terraform configuration
+# Format all files recursively
+[group('Core')]
 fmt:
-    @echo -e "{{COLOR_YELLOW}}Formatting Terraform configuration...{{COLOR_DEFAULT}}"
-    terraform fmt -recursive {{justfile_directory()}}
+    @{{ _say }} '{{ YELLOW }}' "Formatting with {{ TF_BIN }}..."
+    {{ TF_BIN }} fmt -recursive
 
-# Generate Terraform plan
-plan: init fmt
-    @echo -e "{{COLOR_YELLOW}}Generating Terraform plan...{{COLOR_DEFAULT}}"
-    terraform plan {{TF_MORE_ARGS}}
+# Check formatting without changing files (for CI)
+[group('Core')]
+fmt-check:
+    @{{ _say }} '{{ YELLOW }}' "Checking formatting with {{ TF_BIN }}..."
+    {{ TF_BIN }} fmt -check -recursive -diff
 
-# Unlock Terraform state
-unlock:
+# Run the native test framework (*.tftest.hcl)
+[group('Core')]
+test:
+    @{{ _say }} '{{ YELLOW }}' "Running {{ TF_BIN }} test..."
+    {{ TF_BIN }} test
+
+# Show the justfile and binary versions
+[group('Core')]
+version:
+    @echo "xxJust terraform justfile {{ JUST_VERSION }}"
+    {{ TF_BIN }} version
+
+# Check required and optional local tools
+[group('Core')]
+req:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo -e "{{COLOR_YELLOW}}Unlocking Terraform state...{{COLOR_DEFAULT}}"
-    PLAN=$(terraform plan {{TF_MORE_ARGS}} 2>&1 | grep -oE 'ID:\s+[0-9a-f-]+' | awk '{print $2}' || true)
-    if [ -z "$PLAN" ]; then
-        echo "No lock found"
+    {{ _say_fn }}
+    fail=0
+    if ! command -v "{{ TF_BIN }}" >/dev/null 2>&1; then
+        say '{{ RED }}' "missing: {{ TF_BIN }} (set TF_BIN=terraform or TF_BIN=tofu)"
+        fail=1
     else
-        echo "Lock ID: $PLAN"
-        terraform force-unlock -force "$PLAN"
+        case "$(basename "{{ TF_BIN }}")" in
+            *tofu*) min=1.6.0 ;;
+            *) min=1.5.0 ;;
+        esac
+        ver=$("{{ TF_BIN }}" version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+        if [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n1)" = "$min" ]; then
+            say '{{ GREEN }}' "ok: {{ TF_BIN }} $ver (>= $min)"
+        else
+            say '{{ RED }}' "too old: {{ TF_BIN }} $ver (need >= $min)"
+            fail=1
+        fi
+    fi
+    if command -v "{{ CONTAINER_ENGINE }}" >/dev/null 2>&1; then
+        say '{{ GREEN }}' "ok: {{ CONTAINER_ENGINE }} (container engine)"
+    else
+        say '{{ RED }}' "missing: {{ CONTAINER_ENGINE }} (needed by lint, scans, docs, rover, cost)"
+        fail=1
+    fi
+    for tool in fzf dot tfk8s aws gcloud az; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "found (optional): $tool"
+        else
+            say '{{ YELLOW }}' "missing (optional): $tool"
+        fi
+    done
+    exit "$fail"
+
+##########
+# Plan & Apply
+##########
+
+# Plan into the plan file for review, then run `apply`
+[group('Plan & Apply')]
+plan: init fmt
+    @{{ _say }} '{{ YELLOW }}' "Planning with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
+    {{ TF_BIN }} plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
+    @{{ _say }} '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
+
+# Apply the saved plan if there is one, otherwise run an interactive apply
+[group('Plan & Apply')]
+apply: init
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    if [ -f "{{ TF_PLAN_FILE }}" ]; then
+        say '{{ GREEN }}' "Applying saved plan {{ TF_PLAN_FILE }} with {{ TF_BIN }}..."
+        trap 'rm -f "{{ TF_PLAN_FILE }}"' EXIT
+        {{ TF_BIN }} apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "{{ TF_PLAN_FILE }}"
+    else
+        say '{{ YELLOW }}' "No saved plan ({{ TF_PLAN_FILE }}), running an interactive {{ TF_BIN }} apply..."
+        {{ TF_BIN }} apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }}
     fi
 
-# Visualize resources with Blast Radius
-blastradius:
+# Plan only the given addresses into the plan file: just tplan ADDR...
+[group('Plan & Apply')]
+tplan +ADDR: init
     #!/usr/bin/env bash
     set -euo pipefail
-    echo -e "{{COLOR_YELLOW}}Visualizing resources with Blast Radius...{{COLOR_DEFAULT}}"
-    terraform init
-    last_dir=$(basename "$PWD")
-    parent_dir=$(basename "$(dirname "$PWD")")
-    dir_suffix="$parent_dir/$last_dir"
-    docker run --rm -it -p 5000:5000 -v "{{justfile_directory()}}/../../../":/data:ro --security-opt apparmor:unconfined --cap-add=SYS_ADMIN 28mm/blast-radius --serve "/data/$dir_suffix"
-    xdg-open http://localhost:5000
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Warning: -target also pulls in everything the targets depend on."
+    targets=()
+    for addr in "$@"; do targets+=("-target=$addr"); done
+    {{ TF_BIN }} plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${targets[@]}"
+    say '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
 
-# Visualize resources with Rover
-rover:
-    @echo -e "{{COLOR_YELLOW}}Visualizing resources with Rover...{{COLOR_DEFAULT}}"
-    terraform init
-    terraform plan -out plan.out
-    terraform show -json plan.out > plan.json
-    docker run --rm -it -p 9000:9000 -v {{justfile_directory()}}/plan.json:/src/plan.json im2nguyen/rover:latest -planJSONPath=plan.json
-    xdg-open http://localhost:9000
+# Interactive apply of only the given addresses: just tapply ADDR...
+[group('Plan & Apply')]
+tapply +ADDR: init
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Warning: -target also pulls in everything the targets depend on."
+    targets=()
+    for addr in "$@"; do targets+=("-target=$addr"); done
+    {{ TF_BIN }} apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }} "${targets[@]}"
 
-# Generate Terraform graph
-graph:
-    @echo -e "{{COLOR_YELLOW}}Generating Terraform graph...{{COLOR_DEFAULT}}"
-    terraform graph | dot -Tsvg > graph.svg
+# Plan the destruction of everything into the plan file
+[group('Plan & Apply')]
+plan-destroy: init
+    @{{ _say }} '{{ YELLOW }}' "Planning destroy with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
+    {{ TF_BIN }} plan -destroy -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
+    @{{ _say }} '{{ GREEN }}' "Review the plan above, then run 'just apply' to destroy."
 
-# Show current Terraform state
+# Interactive destroy of everything
+[group('Plan & Apply')]
+destroy: init
+    @{{ _say }} '{{ RED }}' "Destroying resources with {{ TF_BIN }}..."
+    {{ TF_BIN }} destroy -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} {{ _AUTO_APPROVE }}
+
+# Sync state with real infrastructure (interactive apply -refresh-only)
+[group('Plan & Apply')]
+refresh: init
+    @{{ _say }} '{{ YELLOW }}' "Refreshing state with {{ TF_BIN }} apply -refresh-only..."
+    {{ TF_BIN }} apply -refresh-only -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
+
+# init, fmt, validate and plan. Never applies.
+[group('Plan & Apply')]
+all: init fmt validate plan
+
+##########
+# State
+##########
+
+# List resources in the state
+[group('State')]
 state:
-    @echo -e "{{COLOR_YELLOW}}Showing current Terraform state...{{COLOR_DEFAULT}}"
-    terraform state list
+    {{ TF_BIN }} state list
 
-# Show providers, workspaces, state, version, and outputs
-info:
-    @echo -e "{{COLOR_GREEN}}Showing providers...{{COLOR_DEFAULT}}"
-    terraform providers
-    @echo -e "{{COLOR_GREEN}}Showing workspaces...{{COLOR_DEFAULT}}"
-    terraform workspace list
-    @echo -e "{{COLOR_GREEN}}Showing state...{{COLOR_DEFAULT}}"
-    terraform state list
-    @echo -e "{{COLOR_GREEN}}Showing version...{{COLOR_DEFAULT}}"
-    terraform --version
-    @echo -e "{{COLOR_GREEN}}Showing outputs...{{COLOR_DEFAULT}}"
-    terraform output
+# Show one resource from the state: just state-show ADDR
+[group('State')]
+state-show ADDR:
+    {{ TF_BIN }} state show {{ quote(ADDR) }}
 
-# Apply Terraform changes
-apply: init fmt
-    @echo -e "{{COLOR_GREEN}}Applying Terraform plan...{{COLOR_DEFAULT}}"
-    terraform apply -parallelism={{TF_PARALLELISM}} {{TF_MORE_ARGS}} {{TF_AUTO_APPLY}}
+# Print the current state, even if it is remote
+[group('State')]
+statepull:
+    {{ TF_BIN }} state pull
 
-# Apply Terraform changes for a specific target
-tapply target: init fmt
-    @echo -e "{{COLOR_GREEN}}Applying Terraform plan for target: {{target}}...{{COLOR_DEFAULT}}"
-    terraform apply -target={{target}} -parallelism={{TF_PARALLELISM}} {{TF_MORE_ARGS}} {{TF_AUTO_APPLY}}
+# Overwrite the (remote) state with a local file: just statepush FILE
+[group('State')]
+statepush FILE:
+    @{{ _confirm }} "Push $1 over the current {{ TF_BIN }} state?"
+    {{ TF_BIN }} state push {{ quote(FILE) }}
 
-# Open Terraform console
-console:
-    @echo -e "{{COLOR_GREEN}}Opening console...{{COLOR_DEFAULT}}"
-    terraform console {{TF_MORE_ARGS}}
-
-# List TF providers
-providers:
-    @echo -e "{{COLOR_GREEN}}Getting providers...{{COLOR_DEFAULT}}"
-    terraform providers
-
-# Taint a Terraform resource
-taint resource:
-    @echo -e "{{COLOR_GREEN}}Tainting: {{resource}}...{{COLOR_DEFAULT}}"
-    terraform taint {{resource}}
-
-# Taint a whole Terraform module
-taintm module:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo -e "{{COLOR_GREEN}}Tainting module: {{module}}...{{COLOR_DEFAULT}}"
-    for addr in $(terraform state list "module.{{module}}"); do
-        terraform taint "$addr"
-    done
-
-# Taint Terraform resources with fzf
-taintfzf:
-    @echo -e "{{COLOR_GREEN}}Tainting with fzf...{{COLOR_DEFAULT}}"
-    terraform state list | fzf | xargs -n 1 terraform taint
-
-# Untaint a whole Terraform module
-untaintm module:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo -e "{{COLOR_GREEN}}Untainting module: {{module}}...{{COLOR_DEFAULT}}"
-    for addr in $(terraform state list "module.{{module}}"); do
-        terraform untaint "$addr"
-    done
-
-# Untaint a Terraform resource
-untaint resource:
-    @echo -e "{{COLOR_GREEN}}Untainting: {{resource}}...{{COLOR_DEFAULT}}"
-    terraform untaint {{resource}}
-
-# Untaint Terraform resources with fzf
-untaintfzf:
-    @echo -e "{{COLOR_GREEN}}Untainting with fzf...{{COLOR_DEFAULT}}"
-    terraform state list | fzf | xargs -n 1 terraform untaint
-
-# Destroy Terraform resources
-destroy:
-    @echo -e "{{COLOR_GREEN}}Destroying Terraform resources...{{COLOR_DEFAULT}}"
-    terraform destroy -parallelism={{TF_PARALLELISM}} {{TF_MORE_ARGS}}
-
-# Refresh Terraform resources
-refresh:
-    @echo -e "{{COLOR_GREEN}}Refreshing Terraform resources...{{COLOR_DEFAULT}}"
-    terraform refresh {{TF_MORE_ARGS}}
-
-# Upgrade Terraform providers
-upgrade:
-    @echo -e "{{COLOR_GREEN}}Upgrading Terraform resources...{{COLOR_DEFAULT}}"
-    terraform init -upgrade
-
-# Delete resource/module from remote state
-rmstate resource:
-    @echo -e "{{COLOR_GREEN}}Deleting resource/module from remote state...{{COLOR_DEFAULT}}"
-    terraform state rm {{resource}}
-
-# Delete all resources from remote state
-rmstateall:
-    @echo -e "{{COLOR_GREEN}}Deleting all resources and modules from remote state...{{COLOR_DEFAULT}}"
-    terraform state rm $(terraform state list)
-
-# Move resource between states
-mvstate source destination:
-    @echo -e "{{COLOR_GREEN}}Moving state...{{COLOR_DEFAULT}}"
-    terraform state mv {{source}} {{destination}}
-
-# Back up Terraform state to local file
+# Save the state to state-backups/<workspace>_<timestamp>.tfstate
+[group('State')]
 statebackup:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo -e "{{COLOR_GREEN}}Backing up Terraform state...{{COLOR_DEFAULT}}"
-    terraform state pull | tail -n+1 > "default_$(date '+%Y%m%d%H%M%S').tfstate"
+    {{ _say_fn }}
+    mkdir -p state-backups
+    ws=$({{ TF_BIN }} workspace show)
+    out="state-backups/${ws}_$(date '+%Y%m%d%H%M%S').tfstate"
+    {{ TF_BIN }} state pull >"$out"
+    say '{{ GREEN }}' "State saved to $out"
 
-# Pull Terraform state
-statepull:
-    @echo -e "{{COLOR_GREEN}}Pulling Terraform state...{{COLOR_DEFAULT}}"
-    terraform state pull
+# Remove resources/modules from the state (not from the cloud): just rmstate ADDR...
+[group('State')]
+rmstate +ADDR:
+    @{{ _confirm }} "Remove $* from the {{ TF_BIN }} state?"
+    {{ TF_BIN }} state rm "$@"
 
-# Push Terraform state from local file
-statepush file:
-    @echo -e "{{COLOR_GREEN}}Pushing Terraform state...{{COLOR_DEFAULT}}"
-    terraform state push {{file}}
+# Remove everything from the state (not from the cloud)
+[group('State')]
+rmstateall:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    {{ _confirm_fn }}
+    mapfile -t addrs < <({{ TF_BIN }} state list)
+    if [ "${#addrs[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "State is already empty."
+        exit 0
+    fi
+    confirm "Remove all ${#addrs[@]} resources from the {{ TF_BIN }} state?"
+    {{ TF_BIN }} state rm "${addrs[@]}"
 
-# Import existing infrastructure into Terraform
-import address id:
-    @echo -e "{{COLOR_GREEN}}Importing...{{COLOR_DEFAULT}}"
-    terraform import {{address}} {{id}}
+# Move/rename an address in the state: just mvstate SRC DST
+[group('State')]
+mvstate SRC DST:
+    @{{ _confirm }} "Move $1 to $2 in the {{ TF_BIN }} state?"
+    {{ TF_BIN }} state mv {{ quote(SRC) }} {{ quote(DST) }}
 
-# Clean up Terraform artifacts
-clean:
-    @echo -e "{{COLOR_YELLOW}}Cleaning up Terraform artifacts...{{COLOR_DEFAULT}}"
-    rm -rf ./.terraform
-    rm -rf ./.terraform.lock.hcl
-    rm -rf ./.infracost
+# Import existing infrastructure: just import ADDR ID
+[group('State')]
+import ADDR ID:
+    {{ TF_BIN }} import {{ quote(ADDR) }} {{ quote(ID) }}
 
-# Run tfsec security scan
-tfsec:
-    @echo -e "{{COLOR_YELLOW}}Running tfsec...{{COLOR_DEFAULT}}"
-    docker run --rm -it -v "{{justfile_directory()}}:/src" aquasec/tfsec /src
+# Mark resources for replacement on the next apply: just taint ADDR...
+[group('State')]
+taint +ADDR:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for addr in "$@"; do {{ TF_BIN }} taint "$addr"; done
 
-# Calculate estimated infrastructure costs with infracost
-cost:
-    @echo -e "{{COLOR_YELLOW}}Calculating estimated infrastructure costs with infracost...{{COLOR_DEFAULT}}"
-    docker run --rm -t -v "{{justfile_directory()}}":/src -v ~/.config/infracost:/root/.config/infracost infracost/infracost breakdown --path "/src" --show-skipped
+# Remove the taint from resources: just untaint ADDR...
+[group('State')]
+untaint +ADDR:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for addr in "$@"; do {{ TF_BIN }} untaint "$addr"; done
 
-# Alias for cost
-infracost: cost
+# Taint every resource in a module: just taintm MODULE
+[group('State')]
+taintm MODULE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ TF_BIN }} state list "module.$1" | while read -r addr; do {{ TF_BIN }} taint "$addr"; done
 
-# Run KICS SAST scan
+# Untaint every resource in a module: just untaintm MODULE
+[group('State')]
+untaintm MODULE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ TF_BIN }} state list "module.$1" | while read -r addr; do {{ TF_BIN }} untaint "$addr"; done
+
+# Pick resources to taint with fzf (TAB for multi-select)
+[group('State')]
+taintfzf:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ TF_BIN }} state list | fzf --multi | while read -r addr; do {{ TF_BIN }} taint "$addr"; done
+
+# Pick resources to untaint with fzf (TAB for multi-select)
+[group('State')]
+untaintfzf:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ TF_BIN }} state list | fzf --multi | while read -r addr; do {{ TF_BIN }} untaint "$addr"; done
+
+# Force-unlock the state: just unlock [LOCK_ID] (detects the lock ID when omitted)
+[group('State')]
+unlock LOCK_ID="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    {{ _confirm_fn }}
+    id="${1:-}"
+    if [ -z "$id" ]; then
+        say '{{ YELLOW }}' "Looking for a state lock..."
+        id=$({{ TF_BIN }} plan -input=false -no-color -refresh=false -lock-timeout=0s 2>&1 | awk '/^ *ID: / {print $2; exit}' || true)
+    fi
+    if [ -z "$id" ]; then
+        say '{{ GREEN }}' "No lock found."
+        exit 0
+    fi
+    confirm "Force-unlock {{ TF_BIN }} state lock $id?"
+    {{ TF_BIN }} force-unlock -force "$id"
+
+##########
+# Workspaces
+##########
+
+# List workspaces
+[group('Workspaces')]
+ws:
+    {{ TF_BIN }} workspace list
+
+# Switch to a workspace: just ws-select NAME
+[group('Workspaces')]
+ws-select NAME:
+    {{ TF_BIN }} workspace select {{ quote(NAME) }}
+
+# Create and switch to a workspace: just ws-new NAME
+[group('Workspaces')]
+ws-new NAME:
+    {{ TF_BIN }} workspace new {{ quote(NAME) }}
+
+##########
+# Inspect
+##########
+
+# Show outputs
+[group('Inspect')]
+output:
+    {{ TF_BIN }} output
+
+# Show the saved plan if there is one, otherwise the state
+[group('Inspect')]
+show:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -f "{{ TF_PLAN_FILE }}" ]; then
+        {{ TF_BIN }} show "{{ TF_PLAN_FILE }}"
+    else
+        {{ TF_BIN }} show
+    fi
+
+# List providers and the modules that need them
+[group('Inspect')]
+providers:
+    {{ TF_BIN }} providers
+
+# Show providers, workspaces, state, version and outputs
+[group('Inspect')]
+info:
+    @{{ _say }} '{{ GREEN }}' "Providers:"
+    {{ TF_BIN }} providers
+    @{{ _say }} '{{ GREEN }}' "Workspaces:"
+    {{ TF_BIN }} workspace list
+    @{{ _say }} '{{ GREEN }}' "State:"
+    {{ TF_BIN }} state list
+    @{{ _say }} '{{ GREEN }}' "Version:"
+    {{ TF_BIN }} version
+    @{{ _say }} '{{ GREEN }}' "Outputs:"
+    {{ TF_BIN }} output
+
+# Open the interactive console
+[group('Inspect')]
+console:
+    {{ TF_BIN }} console
+
+# Render the dependency graph to graph.svg (needs graphviz)
+[group('Inspect')]
+graph:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    command -v dot >/dev/null 2>&1 || { say '{{ RED }}' "graphviz (dot) is not installed" >&2; exit 1; }
+    {{ TF_BIN }} graph | dot -Tsvg >graph.svg
+    say '{{ GREEN }}' "Graph written to graph.svg"
+
+##########
+# Quality & Security
+##########
+
+# Run tflint (--init, then --recursive) in a container
+[group('Quality & Security')]
+lint:
+    @{{ _say }} '{{ YELLOW }}' "Running tflint..."
+    {{ _RUN }} -v "$PWD:/src" -w /src --entrypoint sh {{ TFLINT_IMAGE }} -c 'tflint --init && tflint --recursive'
+
+# Scan the configuration for misconfigurations with trivy
+[group('Quality & Security')]
+trivy:
+    @{{ _say }} '{{ YELLOW }}' "Running trivy config..."
+    {{ _RUN }} -v "$PWD:/src:ro" {{ TRIVY_IMAGE }} config /src
+
+# Deprecated: tfsec is now part of trivy, runs `trivy`
+[group('Quality & Security')]
+tfsec: && trivy
+    @{{ _say }} '{{ YELLOW }}' "tfsec is deprecated and merged into trivy, running 'just trivy' instead."
+
+# Scan with checkov
+[group('Quality & Security')]
+checkov:
+    @{{ _say }} '{{ YELLOW }}' "Running checkov..."
+    {{ _RUN }} -v "$PWD:/src:ro" {{ CHECKOV_IMAGE }} -d /src
+
+# Scan with KICS
+[group('Quality & Security')]
 kics:
-    @echo -e "{{COLOR_YELLOW}}Running KICS...{{COLOR_DEFAULT}}"
-    docker run --rm -t -v .:/path checkmarx/kics scan -p /path
+    @{{ _say }} '{{ YELLOW }}' "Running KICS..."
+    {{ _RUN }} -v "$PWD:/src:ro" {{ KICS_IMAGE }} scan --no-progress -p /src
 
-# Run semgrep security scan
+# Scan with semgrep (--config auto)
+[group('Quality & Security')]
 semgrep:
-    @echo -e "{{COLOR_YELLOW}}Running semgrep...{{COLOR_DEFAULT}}"
-    docker run --rm -t -v .:/src returntocorp/semgrep semgrep --config auto
+    @{{ _say }} '{{ YELLOW }}' "Running semgrep..."
+    {{ _RUN }} -v "$PWD:/src" -w /src {{ SEMGREP_IMAGE }} semgrep scan --config auto
 
-# Run Mega Linter on the whole repository
+# Run MegaLinter (terraform flavor) on the whole git repo (SLOW)
+[group('Quality & Security')]
 megalint:
-    @echo -e "{{COLOR_YELLOW}}Running Mega Linter on the whole repository...{{COLOR_DEFAULT}}"
-    docker run --rm -e LOG_FILE="none" -e REPORT_OUTPUT_FOLDER='/tmp/' -v $(git rev-parse --show-toplevel):/tmp/lint oxsecurity/megalinter:v6 mega-linter-runner -p /tmp/lint/
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    say '{{ YELLOW }}' "Running MegaLinter on $root..."
+    {{ _RUN }} -e DEFAULT_WORKSPACE=/tmp/lint -e LOG_FILE=none -e REPORT_OUTPUT_FOLDER=none -v "$root:/tmp/lint" {{ MEGALINTER_IMAGE }}
 
-# Generate Terraform documentation
+# lint + trivy
+[group('Quality & Security')]
+scan: lint trivy
+
+##########
+# Docs & Visuals
+##########
+
+# Inject a terraform-docs table into README.md
+[group('Docs & Visuals')]
 docs:
-    @echo -e "{{COLOR_YELLOW}}Generating Terraform documentation...{{COLOR_DEFAULT}}"
-    terraform-docs md ./ > README.md
+    @{{ _say }} '{{ YELLOW }}' "Generating docs into README.md..."
+    {{ _RUN }} {{ _USER }} -v "$PWD:/src" -w /src {{ TFDOCS_IMAGE }} markdown table --output-file README.md --output-mode inject /src
 
-# Convert K8s YAML to Terraform resource
+# Visualize the plan with Rover on http://localhost:9000
+[group('Docs & Visuals')]
+rover: init
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    tmp_plan="rover.tfplan"
+    trap 'rm -f "$tmp_plan"' EXIT
+    {{ TF_BIN }} plan -out="$tmp_plan" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }}
+    {{ TF_BIN }} show -json "$tmp_plan" >plan.json
+    say '{{ GREEN }}' "Rover will be on http://localhost:9000 (Ctrl+C to stop)"
+    if command -v xdg-open >/dev/null 2>&1; then (sleep 3 && xdg-open http://localhost:9000 >/dev/null 2>&1) & fi
+    {{ _RUN }} -p 9000:9000 -v "$PWD/plan.json:/src/plan.json:ro" {{ ROVER_IMAGE }} -planJSONPath=/src/plan.json
+
+# Estimate costs with infracost (needs ~/.config/infracost/credentials.yml or INFRACOST_API_KEY)
+[group('Docs & Visuals')]
+cost:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Estimating costs with infracost..."
+    cfg=()
+    if [ -d "$HOME/.config/infracost" ]; then cfg=(-v "$HOME/.config/infracost:/root/.config/infracost:ro"); fi
+    {{ _RUN }} -e INFRACOST_API_KEY "${cfg[@]}" -v "$PWD:/src:ro" {{ INFRACOST_IMAGE }} breakdown --path /src --show-skipped
+
+alias infracost := cost
+
+##########
+# Maintenance
+##########
+
+# Lock provider checksums for TF_LOCK_PLATFORMS
+[group('Maintenance')]
+lock:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    platforms=()
+    for p in {{ TF_LOCK_PLATFORMS }}; do platforms+=("-platform=$p"); done
+    {{ TF_BIN }} providers lock "${platforms[@]}"
+
+# Remove .terraform, plan files, graph.svg, .infracost (lock file only with CLEAN_LOCK=yes)
+[group('Maintenance')]
+clean:
+    @{{ _confirm }} "Remove .terraform, {{ TF_PLAN_FILE }}, plan.json, graph.svg and .infracost?"
+    rm -rf .terraform "{{ TF_PLAN_FILE }}" plan.json graph.svg .infracost
+    if [ "{{ CLEAN_LOCK }}" = "yes" ]; then rm -f .terraform.lock.hcl; fi
+
+# Convert input.yaml (Kubernetes) into converted.tf with tfk8s
+[group('Maintenance')]
 tfk8s:
-    @echo -e "{{COLOR_YELLOW}}Converting K8s YAML (input.yaml) to Terraform resource (converted.tf)...{{COLOR_DEFAULT}}"
+    @command -v tfk8s >/dev/null 2>&1 || { echo "tfk8s is not installed: https://github.com/jrhouston/tfk8s" >&2; exit 1; }
     tfk8s -f input.yaml -o converted.tf
 
-# Check awscli version
-check-awscli-version:
+# Update this justfile (or the file it is imported from) to the latest release
+[group('Maintenance')]
+update-self:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo -e "{{COLOR_YELLOW}}Checking awscli version...{{COLOR_DEFAULT}}"
-    if aws --version 2>&1 | awk '{split($2,ver,"."); if (ver[1] > 2) exit 0; else exit 1}'; then
-        echo -e "{{COLOR_GREEN}}OK{{COLOR_DEFAULT}}"
-    else
-        echo -e "\033[0;31mError: awscli version must be greater than 2.x\033[0m"
+    {{ _say_fn }}
+    target="{{ source_file() }}"
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    say '{{ YELLOW }}' "Fetching {{ JUST_REPOSITORY }}..."
+    curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$tmp" "{{ JUST_REPOSITORY }}"
+    getver() { grep '^JUST_VERSION := ' "$1" | head -n1 | sed 's/.*:= *"\(.*\)"/\1/'; }
+    new=$(getver "$tmp" || true)
+    if [ ! -s "$tmp" ] || [ -z "$new" ]; then
+        say '{{ RED }}' "Download is empty or has no JUST_VERSION line, not updating." >&2
         exit 1
     fi
-
-# Check terraform version
-check-terraform-version:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo -e "{{COLOR_YELLOW}}Checking terraform version...{{COLOR_DEFAULT}}"
-    if terraform version | awk '{split($2,ver,"."); if (ver[1] > 1 || (ver[1] == 1 && ver[2] >= 4 && ver[3] >= 2)) exit 0; else exit 1}'; then
-        echo -e "{{COLOR_GREEN}}OK{{COLOR_DEFAULT}}"
+    cur=$(getver "$target" || true)
+    echo "Current version: ${cur:-unknown} ($target)"
+    echo "Latest version:  $new"
+    if [ "$cur" != "$new" ] && [ "$(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -n1)" = "$new" ]; then
+        cat "$tmp" >"$target"
+        say '{{ GREEN }}' "Updated $target to $new."
     else
-        echo -e "\033[0;31mError: terraform version must be equal to or greater than 1.4.2\033[0m"
-        exit 1
+        say '{{ GREEN }}' "Already up to date."
     fi
 
-# Check local dependency requirements
-req: check-awscli-version check-terraform-version
-    @echo -e "{{COLOR_YELLOW}}Checking local dependency requirements...{{COLOR_DEFAULT}}"
-
-# Run all: init, validate, fmt, plan, apply
-all: init validate fmt plan apply
+# List all recipes
+[group('Maintenance')]
+help:
+    @{{ just_executable() }} --justfile "{{ justfile() }}" --list --unsorted
