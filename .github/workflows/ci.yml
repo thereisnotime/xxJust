@@ -1,32 +1,109 @@
-name: Lint Justfiles
+name: CI
 
 on:
   push:
-    paths:
-      - '**/justfile'
   pull_request:
-    paths:
-      - '**/justfile'
+
+permissions:
+  contents: read
+
+env:
+  JUST_VERSION: "1.59.0"
+  SOPS_VERSION: "3.13.3"
+  AGE_VERSION: "1.4.0"
 
 jobs:
-  lint-justfiles:
+  lint:
+    name: Lint justfiles
     runs-on: ubuntu-latest
-
     steps:
       - name: Check out the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install just
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
 
-      - name: Find and lint Justfiles
+      - name: Check formatting and list recipes
         run: |
-          find . -name justfile -type f -print0 | while IFS= read -r -d '' justfile; do
-            dir=$(dirname "$justfile")
-            echo "Checking $justfile..."
-            just --justfile "$justfile" --summary > /dev/null
-            if [ $? -ne 0 ]; then
-              echo "Linting failed for $justfile"
-              exit 1
-            fi
+          set -euo pipefail
+          for justfile in terraform/justfile docker/justfile; do
+            echo "::group::$justfile"
+            just --justfile "$justfile" --fmt --check --unstable
+            just --justfile "$justfile" --list
+            echo "::endgroup::"
           done
+
+  terraform:
+    name: Terraform smoke (${{ matrix.tf_bin }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tf_bin: [terraform, tofu]
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Install Terraform
+        if: matrix.tf_bin == 'terraform'
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Install OpenTofu
+        if: matrix.tf_bin == 'tofu'
+        uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_wrapper: false
+
+      - name: Install sops and age
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64"
+          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.checksums.txt"
+          grep " sops-v${SOPS_VERSION}.linux.amd64\$" "sops-v${SOPS_VERSION}.checksums.txt" | sha256sum -c -
+          sudo install -m 0755 "sops-v${SOPS_VERSION}.linux.amd64" /usr/local/bin/sops
+          curl -fsSL "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz" | tar -xz
+          sudo install -m 0755 age/age age/age-keygen /usr/local/bin/
+          sops --version
+          age --version
+
+      - name: Smoke test
+        env:
+          TF_BIN: ${{ matrix.tf_bin }}
+          REQUIRE_SOPS: "yes"
+        run: tests/smoke-terraform.sh
+
+  docker:
+    name: Docker smoke
+    runs-on: ubuntu-latest
+    env:
+      CONTAINER_ENGINE: docker
+      IMAGE_NAME: xxjust-test
+      NO_COLOR: "1"
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Lint, build and test the fixture image
+        working-directory: tests/docker
+        run: |
+          set -euo pipefail
+          cp ../../docker/justfile justfile
+          just lint
+          just build
+          just test
+          just size

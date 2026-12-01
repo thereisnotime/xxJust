@@ -1,0 +1,20 @@
+schemaVersion: 2.0.0
+
+commandTests:
+  - name: hello prints a greeting
+    command: hello
+    expectedOutput: ["hello from xxJust"]
+  - name: runs as the app user
+    command: id
+    args: ["-u"]
+    expectedOutput: ["10001"]
+
+fileExistenceTests:
+  - name: hello script
+    path: /usr/local/bin/hello
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+
+metadataTest:
+  user: "10001"
+  cmd: ["hello"]
