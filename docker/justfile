@@ -1,120 +1,386 @@
 #########################################
-# TINT - Docker Justfile
+# TINT - Docker / Podman Justfile
+# https://github.com/thereisnotime/xxJust
 #########################################
 
-# Define live updates
-JUST_REPOSITORY := "https://raw.githubusercontent.com/thereisnotime/xxJust/master/docker/justfile"
-JUST_VERSION := "1.0"
+# Live updates (see `just update-self`)
+JUST_REPOSITORY := env("JUST_REPOSITORY", "https://raw.githubusercontent.com/thereisnotime/xxJust/master/docker/justfile")
+JUST_VERSION := "2.0.0"
 
-# Project Configuration
-IMAGE_NAME := "tempimage"
-IMAGE_TAG := "latest"
-REGISTRY := "hub.docker.com"
+# Load .env if it exists. Every variable below can be overridden from the
+# environment, from .env or on the command line (`just IMAGE_TAG=dev build`).
+set dotenv-load
+set shell := ["bash", "-euo", "pipefail", "-c"]
+set positional-arguments
 
-# Define colors
-COLOR_DEFAULT := '\033[0m'
-COLOR_GREEN := '\033[0;32m'
-COLOR_YELLOW := '\033[0;33m'
+# Image name defaults to the lowercased project directory name
+IMAGE_NAME := env("IMAGE_NAME", replace_regex(lowercase(file_name(justfile_directory())), '[^a-z0-9._-]', '-'))
+IMAGE_TAG := env("IMAGE_TAG", "latest")
+REGISTRY := env("REGISTRY", "docker.io")
+DOCKERFILE := env("DOCKERFILE", "Dockerfile")
+BUILD_CONTEXT := env("BUILD_CONTEXT", ".")
 
-# Load .env file if it exists
-set dotenv-load := true
+# Extra flags for build, e.g. "--build-arg FOO=bar --target prod"
+BUILD_ARGS := env("BUILD_ARGS", "")
+PLATFORMS := env("PLATFORMS", "linux/amd64,linux/arm64")
 
-# Default recipe - show help
-default: help
+# Short commit SHA, empty outside a git repo
+GIT_SHA := env("GIT_SHA", `git rev-parse --short HEAD 2>/dev/null || true`)
+COMPOSE_FILE := env("COMPOSE_FILE", "compose.yaml")
 
-# Show available recipes
-help:
-    @printf "{{COLOR_GREEN}}Available recipes:{{COLOR_DEFAULT}}\n\
-        {{COLOR_YELLOW}}all{{COLOR_DEFAULT}}         This will lint, build and test\n\
-        {{COLOR_YELLOW}}test{{COLOR_DEFAULT}}        Test the latest built image\n\
-        {{COLOR_YELLOW}}build{{COLOR_DEFAULT}}       Build Docker image\n\
-        {{COLOR_YELLOW}}build-run{{COLOR_DEFAULT}}   Build and run Docker container and remove it after exit\n\
-        {{COLOR_YELLOW}}run{{COLOR_DEFAULT}}         Run Docker container\n\
-        {{COLOR_YELLOW}}push{{COLOR_DEFAULT}}        Push Docker image to the registry\n\
-        {{COLOR_YELLOW}}pull{{COLOR_DEFAULT}}        Pull Docker image from the registry\n\
-        {{COLOR_YELLOW}}clean{{COLOR_DEFAULT}}       Remove Docker image and containers\n\
-        {{COLOR_YELLOW}}dive{{COLOR_DEFAULT}}        Analyze image disk usage with dive\n\
-        {{COLOR_YELLOW}}lint{{COLOR_DEFAULT}}        Run all linters\n\
-        {{COLOR_YELLOW}}megalint{{COLOR_DEFAULT}}    Run megalinter on the whole repository\n\
-        {{COLOR_YELLOW}}trivy{{COLOR_DEFAULT}}       Run trivy on the built image\n\
-        {{COLOR_YELLOW}}update-self{{COLOR_DEFAULT}} Updates justfile to latest\n"
+# Name of the running container used by `run` and `exec`
+CONTAINER_NAME := env("CONTAINER_NAME", IMAGE_NAME)
 
-# Update justfile to latest version
+# podman if it is on PATH, otherwise docker
+CONTAINER_ENGINE := env("CONTAINER_ENGINE", `command -v podman >/dev/null 2>&1 && echo podman || echo docker`)
+
+# Engine API socket for tools that need it (mounted at /var/run/docker.sock in the tool container)
+CONTAINER_SOCK := env("CONTAINER_SOCK", if CONTAINER_ENGINE =~ 'podman' { `p="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"; [ -S "$p" ] && echo "$p" || echo /run/podman/podman.sock` } else { "/var/run/docker.sock" })
+
+# yes skips the confirmation prompt of dangerous recipes
+CONFIRM := env("CONFIRM", "no")
+
+# Tool images, bump them here
+HADOLINT_IMAGE := env("HADOLINT_IMAGE", "docker.io/hadolint/hadolint:v2.15.1")
+CST_IMAGE := env("CST_IMAGE", "ghcr.io/googlecontainertools/container-structure-test:1.22.1")
+TRIVY_IMAGE := env("TRIVY_IMAGE", "docker.io/aquasec/trivy:0.77.0")
+DIVE_IMAGE := env("DIVE_IMAGE", "docker.io/wagoodman/dive:v0.13")
+MEGALINTER_IMAGE := env("MEGALINTER_IMAGE", "ghcr.io/oxsecurity/megalinter:v10")
+
+# Colors. They are dropped at print time when NO_COLOR is set or stdout is not a terminal.
+GREEN := '\033[0;32m'
+YELLOW := '\033[0;33m'
+RED := '\033[0;31m'
+DEFAULT := '\033[0m'
+
+# Image references
+IMAGE := IMAGE_NAME + ":" + IMAGE_TAG
+IMAGE_REF := REGISTRY + "/" + IMAGE_NAME + ":" + IMAGE_TAG
+
+# Internal helpers
+_IS_PODMAN := if CONTAINER_ENGINE =~ 'podman' { "true" } else { "false" }
+_RUN := CONTAINER_ENGINE + " run --rm --security-opt label=disable"
+
+# docker runs tools as root, so files they write would end up owned by root. Rootless podman maps root to you.
+_USER := if _IS_PODMAN == "true" { "" } else { "-u $(id -u):$(id -g)" }
+_say_fn := 'say() { if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then printf "%b%s%b\n" "$1" "$2" "' + DEFAULT + '"; else printf "%s\n" "$2"; fi; }'
+_say := _say_fn + '; say'
+_confirm_fn := 'confirm() { [ "' + CONFIRM + '" = "yes" ] && return 0; printf "%s [y/N] " "$1"; read -r reply || reply=""; case "$reply" in [yY] | [yY][eE][sS]) return 0 ;; esac; echo "Aborted."; exit 1; }'
+_confirm := _confirm_fn + '; confirm'
+
+# Saves the image to a tar in a temp dir so tools can read it without the engine socket
+_save_fn := "save_image() { tmpdir=$(mktemp -d); trap 'rm -rf \"$tmpdir\"' EXIT; " + CONTAINER_ENGINE + " save -o \"$tmpdir/image.tar\" '" + IMAGE + "'; }"
+
+# List all recipes
+[default]
+[private]
+default:
+    @{{ just_executable() }} --justfile "{{ justfile() }}" --list --unsorted
+
+##########
+# Build
+##########
+
+# Build the image with OCI labels, tagged IMAGE_TAG and the git SHA
+[group('Build')]
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    tags=(-t "{{ IMAGE }}")
+    if [ -n "{{ GIT_SHA }}" ]; then tags+=(-t "{{ IMAGE_NAME }}:{{ GIT_SHA }}"); fi
+    source_url=$(git config --get remote.origin.url 2>/dev/null | sed -E 's#^git@([^:]+):#https://\1/#; s#^(https?://)[^@/]*@#\1#; s#\.git$##' || true)
+    say '{{ YELLOW }}' "Building {{ IMAGE }} with {{ CONTAINER_ENGINE }}..."
+    {{ CONTAINER_ENGINE }} build -f "{{ DOCKERFILE }}" "${tags[@]}" \
+        --label "org.opencontainers.image.revision={{ GIT_SHA }}" \
+        --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --label "org.opencontainers.image.source=${source_url}" \
+        {{ BUILD_ARGS }} "{{ BUILD_CONTEXT }}"
+
+# Build without the layer cache
+[group('Build')]
+build-nc:
+    {{ CONTAINER_ENGINE }} build --no-cache -f "{{ DOCKERFILE }}" -t "{{ IMAGE }}" {{ BUILD_ARGS }} "{{ BUILD_CONTEXT }}"
+
+# Build for PLATFORMS (podman manifest / docker buildx)
+[group('Build')]
+build-multi:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Building {{ IMAGE_REF }} for {{ PLATFORMS }}..."
+    if [ "{{ _IS_PODMAN }}" = "true" ]; then
+        {{ CONTAINER_ENGINE }} build --platform "{{ PLATFORMS }}" --manifest "{{ IMAGE_REF }}" -f "{{ DOCKERFILE }}" {{ BUILD_ARGS }} "{{ BUILD_CONTEXT }}"
+        say '{{ GREEN }}' "Push it with: podman manifest push --all {{ IMAGE_REF }}"
+    else
+        {{ CONTAINER_ENGINE }} buildx build --platform "{{ PLATFORMS }}" -t "{{ IMAGE_REF }}" -f "{{ DOCKERFILE }}" {{ BUILD_ARGS }} "{{ BUILD_CONTEXT }}"
+    fi
+
+# lint, build, test and scan
+[group('Build')]
+all: lint build test scan
+
+##########
+# Run
+##########
+
+# Run the image (args are passed to the container): just run [CMD...]
+[group('Run')]
+run *CMD:
+    {{ CONTAINER_ENGINE }} run --rm -i $([ -t 0 ] && echo -t) --name "{{ CONTAINER_NAME }}" "{{ IMAGE }}" "$@"
+
+# Build, then run: just build-run [CMD...]
+[group('Run')]
+build-run *CMD: build
+    {{ CONTAINER_ENGINE }} run --rm -i $([ -t 0 ] && echo -t) --name "{{ CONTAINER_NAME }}" "{{ IMAGE }}" "$@"
+
+# Open a shell in a new container from the image
+[group('Run')]
+shell:
+    {{ CONTAINER_ENGINE }} run --rm -it --entrypoint sh "{{ IMAGE }}"
+
+# Exec into the running CONTAINER_NAME container: just exec [CMD...] (default sh)
+[group('Run')]
+exec *CMD:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$#" -eq 0 ]; then set -- sh; fi
+    {{ CONTAINER_ENGINE }} exec -i $([ -t 0 ] && echo -t) "{{ CONTAINER_NAME }}" "$@"
+
+##########
+# Registry
+##########
+
+# Log in to REGISTRY
+[group('Registry')]
+login:
+    {{ CONTAINER_ENGINE }} login "{{ REGISTRY }}"
+
+# Tag the local image as REGISTRY/IMAGE_NAME (IMAGE_TAG and git SHA)
+[group('Registry')]
+tag:
+    {{ CONTAINER_ENGINE }} tag "{{ IMAGE }}" "{{ IMAGE_REF }}"
+    {{ if GIT_SHA != "" { CONTAINER_ENGINE + " tag '" + IMAGE + "' '" + REGISTRY + "/" + IMAGE_NAME + ":" + GIT_SHA + "'" } else { "true" } }}
+
+# Push IMAGE_TAG and the git SHA tag to REGISTRY
+[group('Registry')]
+push: tag
+    @{{ _say }} '{{ YELLOW }}' "Pushing {{ IMAGE_REF }}..."
+    {{ CONTAINER_ENGINE }} push "{{ IMAGE_REF }}"
+    {{ if GIT_SHA != "" { CONTAINER_ENGINE + " push '" + REGISTRY + "/" + IMAGE_NAME + ":" + GIT_SHA + "'" } else { "true" } }}
+
+# Pull IMAGE_REF and tag it locally
+[group('Registry')]
+pull:
+    {{ CONTAINER_ENGINE }} pull "{{ IMAGE_REF }}"
+    {{ CONTAINER_ENGINE }} tag "{{ IMAGE_REF }}" "{{ IMAGE }}"
+
+##########
+# Quality & Security
+##########
+
+# Lint DOCKERFILE with hadolint (uses .hadolint.yaml if present)
+[group('Quality & Security')]
+lint:
+    @{{ _say }} '{{ YELLOW }}' "Running hadolint on {{ DOCKERFILE }}..."
+    {{ _RUN }} -v "$PWD:/src:ro" -w /src {{ HADOLINT_IMAGE }} hadolint "{{ DOCKERFILE }}"
+
+# Run MegaLinter on the whole git repo (SLOW)
+[group('Quality & Security')]
+megalint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    say '{{ YELLOW }}' "Running MegaLinter on $root..."
+    {{ _RUN }} -e DEFAULT_WORKSPACE=/tmp/lint -e LOG_FILE=none -e REPORT_OUTPUT_FOLDER=none -e DISABLE_LINTERS=SPELL_CSPELL -v "$root:/tmp/lint" {{ MEGALINTER_IMAGE }}
+
+# Run container-structure-test with tests/test.yml against the image
+[group('Quality & Security')]
+test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    if [ ! -f tests/test.yml ]; then
+        say '{{ RED }}' "tests/test.yml not found. See https://github.com/GoogleContainerTools/container-structure-test#example" >&2
+        exit 1
+    fi
+    if [ ! -S "{{ CONTAINER_SOCK }}" ]; then
+        say '{{ RED }}' "No engine socket at {{ CONTAINER_SOCK }}. For podman: systemctl --user enable --now podman.socket" >&2
+        exit 1
+    fi
+    say '{{ YELLOW }}' "Testing {{ IMAGE }}..."
+    {{ _RUN }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" -v "$PWD/tests:/tests:ro" {{ CST_IMAGE }} test --image "{{ IMAGE }}" --config /tests/test.yml
+
+# Scan the image for vulnerabilities with trivy
+[group('Quality & Security')]
+trivy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Scanning {{ IMAGE }} with trivy..."
+    if [ "{{ _IS_PODMAN }}" = "true" ]; then
+        {{ _save_fn }}
+        save_image
+        {{ _RUN }} -v "$tmpdir:/input:ro" {{ TRIVY_IMAGE }} image --input /input/image.tar
+    else
+        {{ _RUN }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" {{ TRIVY_IMAGE }} image "{{ IMAGE }}"
+    fi
+
+# Same as trivy
+[group('Quality & Security')]
+scan: trivy
+
+# Write a CycloneDX SBOM of the image to sbom.cdx.json
+[group('Quality & Security')]
+sbom:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Generating SBOM for {{ IMAGE }}..."
+    if [ "{{ _IS_PODMAN }}" = "true" ]; then
+        {{ _save_fn }}
+        save_image
+        {{ _RUN }} -v "$tmpdir:/input:ro" -v "$PWD:/out" {{ TRIVY_IMAGE }} image --format cyclonedx --output /out/sbom.cdx.json --input /input/image.tar
+    else
+        {{ _RUN }} {{ _USER }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" -v "$PWD:/out" {{ TRIVY_IMAGE }} image --format cyclonedx --output /out/sbom.cdx.json "{{ IMAGE }}"
+    fi
+    say '{{ GREEN }}' "SBOM written to sbom.cdx.json"
+
+# Analyze layer efficiency with dive (CI mode)
+[group('Quality & Security')]
+dive:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    say '{{ YELLOW }}' "Analyzing {{ IMAGE }} with dive..."
+    if [ "{{ _IS_PODMAN }}" = "true" ]; then
+        {{ _save_fn }}
+        save_image
+        {{ _RUN }} -e CI=true -v "$tmpdir:/input:ro" {{ DIVE_IMAGE }} docker-archive:///input/image.tar
+    else
+        {{ _RUN }} -e CI=true -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" {{ DIVE_IMAGE }} "{{ IMAGE }}"
+    fi
+
+# Show the image layer history
+[group('Quality & Security')]
+history:
+    {{ CONTAINER_ENGINE }} history "{{ IMAGE }}"
+
+# Show the image size
+[group('Quality & Security')]
+size:
+    @{{ CONTAINER_ENGINE }} image inspect --format '{{{{.Size}}' "{{ IMAGE }}" | LC_ALL=C awk '{ printf "{{ IMAGE }}: %.1f MB\n", $1 / 1000 / 1000 }'
+
+##########
+# Compose
+##########
+
+# Start the COMPOSE_FILE stack in the background
+[group('Compose')]
+up:
+    {{ CONTAINER_ENGINE }} compose -f "{{ COMPOSE_FILE }}" up -d
+
+# Stop and remove the COMPOSE_FILE stack
+[group('Compose')]
+down:
+    {{ CONTAINER_ENGINE }} compose -f "{{ COMPOSE_FILE }}" down
+
+# Follow the logs of the COMPOSE_FILE stack
+[group('Compose')]
+logs:
+    {{ CONTAINER_ENGINE }} compose -f "{{ COMPOSE_FILE }}" logs -f
+
+# List the containers of the COMPOSE_FILE stack
+[group('Compose')]
+ps:
+    {{ CONTAINER_ENGINE }} compose -f "{{ COMPOSE_FILE }}" ps
+
+##########
+# Maintenance
+##########
+
+# Remove the image tags built by this justfile
+[group('Maintenance')]
+clean:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _confirm_fn }}
+    refs=("{{ IMAGE }}" "{{ IMAGE_REF }}")
+    if [ -n "{{ GIT_SHA }}" ]; then refs+=("{{ IMAGE_NAME }}:{{ GIT_SHA }}" "{{ REGISTRY }}/{{ IMAGE_NAME }}:{{ GIT_SHA }}"); fi
+    confirm "Remove ${refs[*]}?"
+    for ref in "${refs[@]}"; do
+        {{ CONTAINER_ENGINE }} rmi "$ref" 2>/dev/null && echo "Removed $ref" || true
+    done
+
+# Remove dangling images and stopped containers
+[group('Maintenance')]
+prune:
+    @{{ _confirm }} "Remove ALL dangling images and stopped containers ({{ CONTAINER_ENGINE }})?"
+    {{ CONTAINER_ENGINE }} container prune -f
+    {{ CONTAINER_ENGINE }} image prune -f
+
+# Show the justfile and engine versions
+[group('Maintenance')]
+version:
+    @echo "xxJust docker justfile {{ JUST_VERSION }}"
+    {{ CONTAINER_ENGINE }} --version
+
+# Check required local tools
+[group('Maintenance')]
+req:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    fail=0
+    if command -v "{{ CONTAINER_ENGINE }}" >/dev/null 2>&1; then
+        say '{{ GREEN }}' "ok: {{ CONTAINER_ENGINE }} ($({{ CONTAINER_ENGINE }} --version))"
+    else
+        say '{{ RED }}' "missing: {{ CONTAINER_ENGINE }}"
+        fail=1
+    fi
+    if [ -S "{{ CONTAINER_SOCK }}" ]; then
+        say '{{ GREEN }}' "ok: socket {{ CONTAINER_SOCK }}"
+    else
+        say '{{ YELLOW }}' "missing socket {{ CONTAINER_SOCK }} (needed by test; podman: systemctl --user enable --now podman.socket)"
+    fi
+    for tool in git curl; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "ok: $tool"
+        else
+            say '{{ YELLOW }}' "missing (optional): $tool"
+        fi
+    done
+    exit "$fail"
+
+# Update this justfile (or the file it is imported from) to the latest release
+[group('Maintenance')]
 update-self:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Fetching current and new JUST_VERSION..."
-    curl --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' --silent -o "justfile.new" "{{JUST_REPOSITORY}}"
-    CURRENT_VERSION_DOT=$(grep '^JUST_VERSION := ' "justfile" | sed 's/.*:= *"\(.*\)"/\1/')
-    CURRENT_VERSION=$(echo "$CURRENT_VERSION_DOT" | tr -d '.')
-    NEW_VERSION_DOT=$(grep '^JUST_VERSION := ' "justfile.new" | sed 's/.*:= *"\(.*\)"/\1/')
-    NEW_VERSION=$(echo "$NEW_VERSION_DOT" | tr -d '.')
-    echo -e "Current JUST_VERSION is {{COLOR_YELLOW}}${CURRENT_VERSION_DOT}{{COLOR_DEFAULT}}"
-    echo -e "New JUST_VERSION is {{COLOR_GREEN}}${NEW_VERSION_DOT}{{COLOR_DEFAULT}}"
-    IS_NEWER=$(awk "BEGIN {print ($CURRENT_VERSION < $NEW_VERSION)}")
-    if [ "$IS_NEWER" -eq 1 ]; then
-        echo -e "{{COLOR_YELLOW}}Updating justfile... {{COLOR_GREEN}}Done!{{COLOR_DEFAULT}}"
-        mv "justfile.new" "justfile"
+    {{ _say_fn }}
+    target="{{ source_file() }}"
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    say '{{ YELLOW }}' "Fetching {{ JUST_REPOSITORY }}..."
+    curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$tmp" "{{ JUST_REPOSITORY }}"
+    getver() { grep '^JUST_VERSION := ' "$1" | head -n1 | sed 's/.*:= *"\(.*\)"/\1/'; }
+    new=$(getver "$tmp" || true)
+    if [ ! -s "$tmp" ] || [ -z "$new" ]; then
+        say '{{ RED }}' "Download is empty or has no JUST_VERSION line, not updating." >&2
+        exit 1
+    fi
+    cur=$(getver "$target" || true)
+    echo "Current version: ${cur:-unknown} ($target)"
+    echo "Latest version:  $new"
+    if [ "$cur" != "$new" ] && [ "$(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -n1)" = "$new" ]; then
+        cat "$tmp" >"$target"
+        say '{{ GREEN }}' "Updated $target to $new."
     else
-        echo -e "Current version is {{COLOR_GREEN}}up-to-date{{COLOR_DEFAULT}}. No need for update."
-        rm "justfile.new"
+        say '{{ GREEN }}' "Already up to date."
     fi
 
-# Lint, build, and test
-all: lint build test
-    @echo -e "{{COLOR_YELLOW}}Done!{{COLOR_DEFAULT}}"
-
-# Clean up artifacts
-clean:
-    @echo -e "{{COLOR_YELLOW}}Cleaning up artifacts...{{COLOR_DEFAULT}}"
-    # TODO: Implement cleanup
-
-# Test the latest built image
-test:
-    @echo -e "{{COLOR_YELLOW}}Testing (needs a built image)...{{COLOR_DEFAULT}}"
-    docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock -v "{{justfile_directory()}}/tests":"/tests" -w "{{justfile_directory()}}" gcr.io/gcp-runtimes/container-structure-test test --image {{IMAGE_NAME}}:{{IMAGE_TAG}} --config /tests/test.yml
-
-# Build Docker image
-build:
-    @echo -e "{{COLOR_YELLOW}}Building Docker image...{{COLOR_DEFAULT}}"
-    docker build -t {{IMAGE_NAME}}:{{IMAGE_TAG}} .
-
-# Run Docker container
-run:
-    @echo -e "{{COLOR_YELLOW}}Running Docker container...{{COLOR_DEFAULT}}"
-    docker run -it {{IMAGE_NAME}}:{{IMAGE_TAG}}
-
-# Build and run Docker container with auto-cleanup
-build-run: build
-    @echo -e "{{COLOR_YELLOW}}Running Docker container with --rm flag...{{COLOR_DEFAULT}}"
-    docker run --rm -it {{IMAGE_NAME}}:{{IMAGE_TAG}}
-
-# Push Docker image to the registry
-push:
-    @echo -e "{{COLOR_YELLOW}}Pushing Docker image to the registry...{{COLOR_DEFAULT}}"
-    docker tag {{IMAGE_NAME}}:{{IMAGE_TAG}} {{REGISTRY}}/{{IMAGE_NAME}}:{{IMAGE_TAG}}
-    docker push {{REGISTRY}}/{{IMAGE_NAME}}:{{IMAGE_TAG}}
-
-# Analyze image disk usage with dive
-dive:
-    @echo -e "{{COLOR_YELLOW}}Analyzing build with dive...{{COLOR_DEFAULT}}"
-    docker run --rm -it -e CI=true -v /var/run/docker.sock:/var/run/docker.sock -v "{{justfile_directory()}}":"{{justfile_directory()}}" -w "{{justfile_directory()}}" wagoodman/dive:latest build -t {{IMAGE_NAME}}:{{IMAGE_TAG}} .
-
-# Pull Docker image from the registry
-pull:
-    @echo -e "{{COLOR_YELLOW}}Pulling Docker image from the registry...{{COLOR_DEFAULT}}"
-    docker pull {{REGISTRY}}/{{IMAGE_NAME}}:{{IMAGE_TAG}}
-
-# Run all linters
-lint: megalint
-    @echo -e "{{COLOR_YELLOW}}Linting...{{COLOR_DEFAULT}}"
-
-# Run Mega Linter on the whole repository
-megalint:
-    @echo -e "{{COLOR_YELLOW}}Running Mega Linter on the whole repository...{{COLOR_DEFAULT}}"
-    docker run --rm -e LOG_FILE="none" -e DISABLE_LINTERS=SPELL_CSPELL -e REPORT_OUTPUT_FOLDER='/tmp/' -v $(git rev-parse --show-toplevel):/tmp/lint oxsecurity/megalinter:v6 mega-linter-runner -p /tmp/lint/
-
-# Run Trivy security scan on the built image
-trivy:
-    @echo -e "{{COLOR_YELLOW}}Running Trivy on the whole repository (needs a built image)...{{COLOR_DEFAULT}}"
-    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image --exit-code 0 {{IMAGE_NAME}}:{{IMAGE_TAG}}
+# List all recipes
+[group('Maintenance')]
+help:
+    @{{ just_executable() }} --justfile "{{ justfile() }}" --list --unsorted
