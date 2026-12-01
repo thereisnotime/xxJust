@@ -566,6 +566,112 @@ unlock LOCK_ID="":
     {{ TF_BIN }} force-unlock -force "$id"
 
 ##########
+# Secrets (SOPS)
+##########
+
+# List detected encrypted files and whether the current key can decrypt them
+[group('Secrets (SOPS)')]
+sops-files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    mapfile -t files < <(sops_detect)
+    if [ -f "$SOPS_DOTENV" ]; then files+=("$SOPS_DOTENV"); fi
+    if [ "${#files[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "No encrypted tfvars or $SOPS_DOTENV found."
+        exit 0
+    fi
+    have_sops=false
+    if command -v sops >/dev/null 2>&1; then have_sops=true; fi
+    for f in "${files[@]}"; do
+        if [ "$have_sops" = false ]; then
+            say '{{ YELLOW }}' "$f: sops is not installed"
+        elif sops_decrypt_file "$f" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "$f: ok"
+        else
+            say '{{ RED }}' "$f: cannot decrypt with the current key"
+        fi
+    done
+
+# Fail if sops is missing or any detected file cannot be decrypted
+[group('Secrets (SOPS)')]
+sops-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    command -v sops >/dev/null 2>&1 || { say '{{ RED }}' "sops is not installed: https://github.com/getsops/sops" >&2; exit 1; }
+    mapfile -t files < <(sops_detect)
+    if [ -f "$SOPS_DOTENV" ]; then files+=("$SOPS_DOTENV"); fi
+    if [ "${#files[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "No encrypted files found."
+        exit 0
+    fi
+    fail=0
+    for f in "${files[@]}"; do
+        if sops_decrypt_file "$f" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "ok: $f"
+        else
+            say '{{ RED }}' "cannot decrypt: $f" >&2
+            fail=1
+        fi
+    done
+    exit "$fail"
+
+# Edit an encrypted file in $EDITOR: just sops-edit FILE
+[group('Secrets (SOPS)')]
+sops-edit FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    # shellcheck disable=SC2046
+    sops edit $(sops_type_flags "$1") "$1"
+
+# Encrypt a file in place with the .sops.yaml creation rules: just sops-encrypt FILE
+[group('Secrets (SOPS)')]
+sops-encrypt FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    sops_env
+    f="$1"
+    [ -f "$f" ] || { say '{{ RED }}' "$f does not exist" >&2; exit 1; }
+    if sops_is_encrypted "$f"; then
+        say '{{ RED }}' "$f is already encrypted, use 'just sops-edit $f'" >&2
+        exit 1
+    fi
+    has_rules=false
+    dir=$(cd "$(dirname "$f")" && pwd)
+    while :; do
+        if [ -f "$dir/.sops.yaml" ] || [ -f "$dir/.sops.yml" ]; then
+            has_rules=true
+            break
+        fi
+        [ "$dir" = "/" ] && break
+        dir=$(dirname "$dir")
+    done
+    if [ "$has_rules" = false ] && [ -z "${SOPS_AGE_RECIPIENTS:-}${SOPS_PGP_FP:-}${SOPS_KMS_ARN:-}${SOPS_GCP_KMS_IDS:-}${SOPS_AZURE_KEYVAULT_URLS:-}${SOPS_HC_VAULT_URIS:-}" ]; then
+        say '{{ RED }}' "No .sops.yaml creation rules found and no key set (e.g. SOPS_AGE_RECIPIENTS). See https://getsops.io/docs/#using-sopsyaml-conf-to-select-kms-pgp-and-age-for-new-files" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2046
+    sops encrypt $(sops_type_flags "$f") -i "$f"
+    say '{{ GREEN }}' "Encrypted $f"
+
+# Print a decrypted file to stdout, never to disk: just sops-decrypt FILE
+[group('Secrets (SOPS)')]
+sops-decrypt FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _sops_fn }}
+    {{ _confirm_fn }}
+    sops_env
+    confirm "Print the decrypted contents of $1 to the terminal?"
+    sops_decrypt_file "$1"
+
+##########
 # Workspaces
 ##########
 
@@ -733,112 +839,6 @@ cost:
     {{ _RUN }} -e INFRACOST_API_KEY "${cfg[@]}" -v "$PWD:/src:ro" {{ INFRACOST_IMAGE }} breakdown --path /src --show-skipped
 
 alias infracost := cost
-
-##########
-# Secrets (SOPS)
-##########
-
-# List detected encrypted files and whether the current key can decrypt them
-[group('Secrets (SOPS)')]
-sops-files:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    {{ _sops_fn }}
-    sops_env
-    mapfile -t files < <(sops_detect)
-    if [ -f "$SOPS_DOTENV" ]; then files+=("$SOPS_DOTENV"); fi
-    if [ "${#files[@]}" -eq 0 ]; then
-        say '{{ YELLOW }}' "No encrypted tfvars or $SOPS_DOTENV found."
-        exit 0
-    fi
-    have_sops=false
-    if command -v sops >/dev/null 2>&1; then have_sops=true; fi
-    for f in "${files[@]}"; do
-        if [ "$have_sops" = false ]; then
-            say '{{ YELLOW }}' "$f: sops is not installed"
-        elif sops_decrypt_file "$f" >/dev/null 2>&1; then
-            say '{{ GREEN }}' "$f: ok"
-        else
-            say '{{ RED }}' "$f: cannot decrypt with the current key"
-        fi
-    done
-
-# Fail if sops is missing or any detected file cannot be decrypted
-[group('Secrets (SOPS)')]
-sops-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    {{ _sops_fn }}
-    sops_env
-    command -v sops >/dev/null 2>&1 || { say '{{ RED }}' "sops is not installed: https://github.com/getsops/sops" >&2; exit 1; }
-    mapfile -t files < <(sops_detect)
-    if [ -f "$SOPS_DOTENV" ]; then files+=("$SOPS_DOTENV"); fi
-    if [ "${#files[@]}" -eq 0 ]; then
-        say '{{ YELLOW }}' "No encrypted files found."
-        exit 0
-    fi
-    fail=0
-    for f in "${files[@]}"; do
-        if sops_decrypt_file "$f" >/dev/null 2>&1; then
-            say '{{ GREEN }}' "ok: $f"
-        else
-            say '{{ RED }}' "cannot decrypt: $f" >&2
-            fail=1
-        fi
-    done
-    exit "$fail"
-
-# Edit an encrypted file in $EDITOR: just sops-edit FILE
-[group('Secrets (SOPS)')]
-sops-edit FILE:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    {{ _sops_fn }}
-    sops_env
-    # shellcheck disable=SC2046
-    sops edit $(sops_type_flags "$1") "$1"
-
-# Encrypt a file in place with the .sops.yaml creation rules: just sops-encrypt FILE
-[group('Secrets (SOPS)')]
-sops-encrypt FILE:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    {{ _sops_fn }}
-    sops_env
-    f="$1"
-    [ -f "$f" ] || { say '{{ RED }}' "$f does not exist" >&2; exit 1; }
-    if sops_is_encrypted "$f"; then
-        say '{{ RED }}' "$f is already encrypted, use 'just sops-edit $f'" >&2
-        exit 1
-    fi
-    has_rules=false
-    dir=$(cd "$(dirname "$f")" && pwd)
-    while :; do
-        if [ -f "$dir/.sops.yaml" ] || [ -f "$dir/.sops.yml" ]; then
-            has_rules=true
-            break
-        fi
-        [ "$dir" = "/" ] && break
-        dir=$(dirname "$dir")
-    done
-    if [ "$has_rules" = false ] && [ -z "${SOPS_AGE_RECIPIENTS:-}${SOPS_PGP_FP:-}${SOPS_KMS_ARN:-}${SOPS_GCP_KMS_IDS:-}${SOPS_AZURE_KEYVAULT_URLS:-}${SOPS_HC_VAULT_URIS:-}" ]; then
-        say '{{ RED }}' "No .sops.yaml creation rules found and no key set (e.g. SOPS_AGE_RECIPIENTS). See https://getsops.io/docs/#using-sopsyaml-conf-to-select-kms-pgp-and-age-for-new-files" >&2
-        exit 1
-    fi
-    # shellcheck disable=SC2046
-    sops encrypt $(sops_type_flags "$f") -i "$f"
-    say '{{ GREEN }}' "Encrypted $f"
-
-# Print a decrypted file to stdout, never to disk: just sops-decrypt FILE
-[group('Secrets (SOPS)')]
-sops-decrypt FILE:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    {{ _sops_fn }}
-    {{ _confirm_fn }}
-    sops_env
-    confirm "Print the decrypted contents of $1 to the terminal?"
-    sops_decrypt_file "$1"
 
 ##########
 # Maintenance

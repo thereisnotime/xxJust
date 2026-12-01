@@ -154,7 +154,7 @@ exec *CMD:
 # Log in to REGISTRY
 [group('Registry')]
 login:
-    {{ CONTAINER_ENGINE }} login "{{ REGISTRY }}"
+    {{ CONTAINER_ENGINE }} login "{{ replace_regex(REGISTRY, "/.*", "") }}"
 
 # Tag the local image as REGISTRY/IMAGE_NAME (IMAGE_TAG and git SHA)
 [group('Registry')]
