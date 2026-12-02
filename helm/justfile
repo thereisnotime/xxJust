@@ -391,7 +391,9 @@ dry-run:
     require_ctx
     values_prepare
     banner
-    hc upgrade --install "$RELEASE" "$CHART" --dry-run=server "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
+    hide=()
+    if [ "$SOPS_ACTIVE" = true ]; then hide=(--hide-secret); fi
+    hc upgrade --install "$RELEASE" "$CHART" --dry-run=server "${hide[@]}" "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
     sops_render_warning "the dry-run output"
 
 # Install or upgrade the release: diff (if helm-diff is there), confirm, then upgrade --install --wait with rollback on failure
