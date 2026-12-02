@@ -5,7 +5,13 @@
 
 # Live updates (see `just update-self`)
 JUST_REPOSITORY := env("JUST_REPOSITORY", "https://raw.githubusercontent.com/thereisnotime/xxJust/master/terraform/justfile")
-JUST_VERSION := "2.0.0"
+JUST_VERSION := "2.1.0"
+
+# release = verified GitHub release asset (default), master = raw file from master, no checksum
+UPDATE_CHANNEL := env("UPDATE_CHANNEL", "release")
+
+# Where update-self downloads the release asset and SHA256SUMS from
+JUST_RELEASE_URL := env("JUST_RELEASE_URL", "https://github.com/thereisnotime/xxJust/releases/latest/download")
 
 # Load .env if it exists. Every variable below can be overridden from the
 # environment, from .env or on the command line (`just TF_BIN=tofu plan`).
@@ -13,9 +19,12 @@ set dotenv-load
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
-# terraform if it is on PATH, otherwise tofu
+# terraform if it is on PATH, otherwise tofu. terragrunt works too (single module, plus `run-all`).
 export TF_BIN := env("TF_BIN", `command -v terraform >/dev/null 2>&1 && echo terraform || echo tofu`)
 TF_PLAN_FILE := env("TF_PLAN_FILE", "tfplan")
+
+# plan-md writes the Markdown here instead of stdout
+PLAN_MD := env("PLAN_MD", "")
 TF_PARALLELISM := env("TF_PARALLELISM", "20")
 
 # Only passed to commands that accept it with both binaries (plan, apply, destroy, refresh-only)
@@ -54,6 +63,9 @@ TFDOCS_IMAGE := env("TFDOCS_IMAGE", "quay.io/terraform-docs/terraform-docs:0.25.
 ROVER_IMAGE := env("ROVER_IMAGE", "docker.io/im2nguyen/rover:v0.3.3")
 INFRACOST_IMAGE := env("INFRACOST_IMAGE", "docker.io/infracost/infracost:0.10")
 
+# Named volume that keeps the trivy DB and checks between runs (`just cache-clean` removes it)
+TRIVY_CACHE_VOLUME := env("TRIVY_CACHE_VOLUME", "xx-trivy-cache")
+
 # Colors. They are dropped at print time when NO_COLOR is set or stdout is not a terminal.
 GREEN := '\033[0;32m'
 YELLOW := '\033[0;33m'
@@ -61,6 +73,16 @@ RED := '\033[0;31m'
 DEFAULT := '\033[0m'
 
 # Internal helpers
+_ASSET := "terraform.justfile"
+
+# terragrunt >= 0.80 forwards commands with `run --`, older releases take them directly
+_TG := if file_name(TF_BIN) == "terragrunt" { "true" } else { "false" }
+_TG_NEW := if _TG == "true" { `v=$("$TF_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1); [ -z "$v" ] || [ "$(printf '%s\n%s\n' 0.80.0 "$v" | sort -V | head -n1)" = 0.80.0 ] && echo true || echo false` } else { "false" }
+_TF := if _TG_NEW == "true" { TF_BIN + " run --tf-forward-stdout --" } else { TF_BIN }
+
+# terragrunt runs the binary in .terragrunt-cache, so it gets an absolute plan file path
+_PLAN := if _TG == "true" { if TF_PLAN_FILE =~ '^/' { TF_PLAN_FILE } else { justfile_directory() / TF_PLAN_FILE } } else { TF_PLAN_FILE }
+_TRIVY_CACHE := "-v " + TRIVY_CACHE_VOLUME + ":/root/.cache/trivy"
 _AUTO_APPROVE := if TF_AUTO_APPROVE == "true" { "-auto-approve" } else { "" }
 _RUN := CONTAINER_ENGINE + " run --rm --security-opt label=disable"
 
@@ -75,9 +97,9 @@ _confirm := _confirm_fn + '; confirm'
 #   sops_env               expands ~ in SOPS_AGE_KEY_FILE / SOPS_AGE_SSH_PRIVATE_KEY_FILE
 #   sops_prepare [novars]  decrypts the tfvars into a private temp dir (wiped on exit, failures included)
 #                          and fills SOPS_VAR_ARGS; novars only loads SOPS_DOTENV
-#   tf ARGS...             runs TF_BIN ARGS with the SOPS_DOTENV values exported (kept in memory, never on disk)
+#   tf ARGS...             runs TF_BIN ARGS (`TF_BIN run -- ARGS` for terragrunt) with the SOPS_DOTENV values exported (kept in memory, never on disk)
 # Decrypted values are never printed.
-_sops_fn := _say_fn + '''
+_sops_fn := _say_fn + "\nTF_CMD=(" + _TF + ")" + '''
 
     CLEANUP=()
     trap 'rm -rf "${CLEANUP[@]}"' EXIT
@@ -185,10 +207,10 @@ _sops_fn := _say_fn + '''
         if [ "${#SOPS_ENV[@]}" -gt 0 ]; then
             (
                 for kv in "${SOPS_ENV[@]}"; do export "${kv?}"; done
-                exec "$TF_BIN" "$@"
+                exec "${TF_CMD[@]}" "$@"
             )
         else
-            "$TF_BIN" "$@"
+            "${TF_CMD[@]}" "$@"
         fi
     }
     tf_fmt() {
@@ -198,7 +220,7 @@ _sops_fn := _say_fn + '''
             if sops_is_encrypted "$f"; then skip=true; fi
         done < <(find . -type d -name '.*' ! -name . -prune -o -type f -name '*.tfvars' -print0)
         if [ "$skip" = false ]; then
-            "$TF_BIN" fmt -recursive "$@"
+            "${TF_CMD[@]}" fmt -recursive "$@"
             return
         fi
         local names=(-name '*.tf' -o -name '*.tfvars' -o -name '*.tftest.hcl')
@@ -206,7 +228,7 @@ _sops_fn := _say_fn + '''
         while IFS= read -r -d '' f; do
             sops_is_encrypted "$f" || files+=("$f")
         done < <(find . -type d -name '.*' ! -name . -prune -o -type f \( "${names[@]}" \) -print0)
-        if [ "${#files[@]}" -gt 0 ]; then "$TF_BIN" fmt "$@" "${files[@]}"; fi
+        if [ "${#files[@]}" -gt 0 ]; then "${TF_CMD[@]}" fmt "$@" "${files[@]}"; fi
     }
     sops_plan_warning() {
         if [ "$SOPS_ACTIVE" = true ]; then
@@ -229,31 +251,31 @@ default:
 [group('Core')]
 init:
     @{{ _say }} '{{ GREEN }}' "Initializing with {{ TF_BIN }}..."
-    {{ TF_BIN }} init
+    {{ _TF }} init
 
 # Initialize and upgrade providers and modules (init -upgrade)
 [group('Core')]
 upgrade:
     @{{ _say }} '{{ GREEN }}' "Upgrading providers and modules with {{ TF_BIN }}..."
-    {{ TF_BIN }} init -upgrade
+    {{ _TF }} init -upgrade
 
 # Migrate state to a changed backend (init -migrate-state)
 [group('Core')]
 migrate:
     @{{ _say }} '{{ GREEN }}' "Migrating state with {{ TF_BIN }}..."
-    {{ TF_BIN }} init -migrate-state
+    {{ _TF }} init -migrate-state
 
 # Reinitialize the backend ignoring saved config (init -reconfigure)
 [group('Core')]
 reconfigure:
     @{{ _say }} '{{ GREEN }}' "Reconfiguring backend with {{ TF_BIN }}..."
-    {{ TF_BIN }} init -reconfigure
+    {{ _TF }} init -reconfigure
 
 # Validate the configuration
 [group('Core')]
 validate:
     @{{ _say }} '{{ YELLOW }}' "Validating configuration with {{ TF_BIN }}..."
-    {{ TF_BIN }} validate
+    {{ _TF }} validate
 
 # Format all files recursively (skips SOPS-encrypted tfvars)
 [group('Core')]
@@ -287,7 +309,8 @@ test:
 [group('Core')]
 version:
     @echo "xxJust terraform justfile {{ JUST_VERSION }}"
-    {{ TF_BIN }} version
+    {{ if _TG == "true" { TF_BIN + " --version" } else { "true" } }}
+    {{ _TF }} version
 
 # Check required and optional local tools
 [group('Core')]
@@ -296,26 +319,52 @@ req:
     set -euo pipefail
     {{ _say_fn }}
     fail=0
-    if ! command -v "{{ TF_BIN }}" >/dev/null 2>&1; then
-        say '{{ RED }}' "missing: {{ TF_BIN }} (set TF_BIN=terraform or TF_BIN=tofu)"
-        fail=1
-    else
-        case "$(basename "{{ TF_BIN }}")" in
+    check_bin() {
+        local bin="$1" min ver
+        if ! command -v "$bin" >/dev/null 2>&1; then
+            say '{{ RED }}' "missing: $bin (set TF_BIN=terraform, TF_BIN=tofu or TF_BIN=terragrunt)"
+            fail=1
+            return
+        fi
+        case "$(basename "$bin")" in
             *tofu*) min=1.6.0 ;;
             *) min=1.5.0 ;;
         esac
-        ver=$("{{ TF_BIN }}" version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+        ver=$("$bin" version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
         if [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n1)" = "$min" ]; then
-            say '{{ GREEN }}' "ok: {{ TF_BIN }} $ver (>= $min)"
+            say '{{ GREEN }}' "ok: $bin $ver (>= $min)"
         else
-            say '{{ RED }}' "too old: {{ TF_BIN }} $ver (need >= $min)"
+            say '{{ RED }}' "too old: $bin $ver (need >= $min)"
             fail=1
         fi
+    }
+    if [ "{{ _TG }}" = "true" ]; then
+        if command -v "{{ TF_BIN }}" >/dev/null 2>&1; then
+            tgver=$("{{ TF_BIN }}" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+            if [ "{{ _TG_NEW }}" = "true" ]; then
+                say '{{ GREEN }}' "ok: terragrunt $tgver (commands run as 'terragrunt run -- CMD')"
+            else
+                say '{{ YELLOW }}' "ok: terragrunt $tgver (older than 0.80, commands are passed to it directly)"
+            fi
+        else
+            say '{{ RED }}' "missing: {{ TF_BIN }}"
+            fail=1
+        fi
+        # terragrunt runs TG_TF_PATH, or tofu when it is installed, otherwise terraform
+        if [ -n "${TG_TF_PATH:-}" ]; then
+            check_bin "$TG_TF_PATH"
+        elif command -v tofu >/dev/null 2>&1; then
+            check_bin tofu
+        else
+            check_bin terraform
+        fi
+    else
+        check_bin "{{ TF_BIN }}"
     fi
     if command -v "{{ CONTAINER_ENGINE }}" >/dev/null 2>&1; then
         say '{{ GREEN }}' "ok: {{ CONTAINER_ENGINE }} (container engine)"
     else
-        say '{{ RED }}' "missing: {{ CONTAINER_ENGINE }} (needed by lint, scans, docs, rover, cost)"
+        say '{{ RED }}' "missing: {{ CONTAINER_ENGINE }} (needed by lint, scans, pre-commit, docs, rover, cost)"
         fail=1
     fi
     if [ "$SOPS_DECRYPT" = "true" ]; then
@@ -326,7 +375,7 @@ req:
             fail=1
         fi
     fi
-    for tool in fzf dot tfk8s sops age aws gcloud az; do
+    for tool in jq terragrunt fzf dot tfk8s sops age aws gcloud az; do
         if command -v "$tool" >/dev/null 2>&1; then
             say '{{ GREEN }}' "found (optional): $tool"
         else
@@ -347,7 +396,7 @@ plan: init fmt
     {{ _sops_fn }}
     sops_prepare
     say '{{ YELLOW }}' "Planning with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
-    tf plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
+    tf plan -out="{{ _PLAN }}" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
     sops_plan_warning "{{ TF_PLAN_FILE }}"
     say '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
 
@@ -362,7 +411,7 @@ apply: init
         sops_prepare novars
         CLEANUP+=("{{ TF_PLAN_FILE }}")
         say '{{ GREEN }}' "Applying saved plan {{ TF_PLAN_FILE }} with {{ TF_BIN }}..."
-        tf apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "{{ TF_PLAN_FILE }}"
+        tf apply -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "{{ _PLAN }}"
     else
         sops_prepare
         say '{{ YELLOW }}' "No saved plan ({{ TF_PLAN_FILE }}), running an interactive {{ TF_BIN }} apply..."
@@ -379,7 +428,7 @@ tplan +ADDR: init
     say '{{ YELLOW }}' "Warning: -target also pulls in everything the targets depend on."
     targets=()
     for addr in "$@"; do targets+=("-target=$addr"); done
-    tf plan -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}" "${targets[@]}"
+    tf plan -out="{{ _PLAN }}" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}" "${targets[@]}"
     sops_plan_warning "{{ TF_PLAN_FILE }}"
     say '{{ GREEN }}' "Review the plan above, then run 'just apply' to apply it."
 
@@ -403,7 +452,7 @@ plan-destroy: init
     {{ _sops_fn }}
     sops_prepare
     say '{{ YELLOW }}' "Planning destroy with {{ TF_BIN }} into {{ TF_PLAN_FILE }}..."
-    tf plan -destroy -out={{ TF_PLAN_FILE }} -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
+    tf plan -destroy -out="{{ _PLAN }}" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
     sops_plan_warning "{{ TF_PLAN_FILE }}"
     say '{{ GREEN }}' "Review the plan above, then run 'just apply' to destroy."
 
@@ -431,6 +480,40 @@ refresh: init
 [group('Plan & Apply')]
 all: init fmt validate plan
 
+# Run a command across every terragrunt unit: just run-all CMD... (apply/destroy need CONFIRM=yes)
+[group('Plan & Apply')]
+run-all +CMD:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    if [ "{{ _TG }}" != "true" ]; then
+        say '{{ RED }}' "run-all needs terragrunt: just TF_BIN=terragrunt run-all $*" >&2
+        exit 1
+    fi
+    mutating=false
+    case "$1" in
+        apply | destroy) mutating=true ;;
+    esac
+    if [ "$mutating" = true ] && [ "{{ CONFIRM }}" != "yes" ]; then
+        say '{{ RED }}' "run-all $1 changes every unit below $PWD. Re-run with CONFIRM=yes to go ahead." >&2
+        exit 1
+    fi
+    # terragrunt adds -auto-approve to apply/destroy in run --all on its own; only allow that with TF_AUTO_APPROVE=true
+    flags=()
+    if [ "$mutating" = true ]; then
+        if [ "{{ TF_AUTO_APPROVE }}" = "true" ]; then
+            if [ "{{ _TG_NEW }}" = "true" ]; then flags+=(--non-interactive); else flags+=(--terragrunt-non-interactive); fi
+        else
+            if [ "{{ _TG_NEW }}" = "true" ]; then flags+=(--no-auto-approve); else flags+=(--terragrunt-no-auto-approve); fi
+        fi
+    fi
+    say '{{ YELLOW }}' "Running '$*' in every terragrunt unit below $PWD..."
+    if [ "{{ _TG_NEW }}" = "true" ]; then
+        "{{ TF_BIN }}" run --all "${flags[@]}" -- "$@"
+    else
+        "{{ TF_BIN }}" run-all "$@" "${flags[@]}"
+    fi
+
 ##########
 # State
 ##########
@@ -438,23 +521,23 @@ all: init fmt validate plan
 # List resources in the state
 [group('State')]
 state:
-    {{ TF_BIN }} state list
+    {{ _TF }} state list
 
 # Show one resource from the state: just state-show ADDR
 [group('State')]
 state-show ADDR:
-    {{ TF_BIN }} state show {{ quote(ADDR) }}
+    {{ _TF }} state show {{ quote(ADDR) }}
 
 # Print the current state, even if it is remote
 [group('State')]
 statepull:
-    {{ TF_BIN }} state pull
+    {{ _TF }} state pull
 
 # Overwrite the (remote) state with a local file: just statepush FILE
 [group('State')]
 statepush FILE:
     @{{ _confirm }} "Push $1 over the current {{ TF_BIN }} state?"
-    {{ TF_BIN }} state push {{ quote(FILE) }}
+    {{ _TF }} state push {{ quote(FILE) }}
 
 # Save the state to state-backups/<workspace>_<timestamp>.tfstate
 [group('State')]
@@ -463,16 +546,16 @@ statebackup:
     set -euo pipefail
     {{ _say_fn }}
     mkdir -p state-backups
-    ws=$({{ TF_BIN }} workspace show)
+    ws=$({{ _TF }} workspace show)
     out="state-backups/${ws}_$(date '+%Y%m%d%H%M%S').tfstate"
-    {{ TF_BIN }} state pull >"$out"
+    {{ _TF }} state pull >"$out"
     say '{{ GREEN }}' "State saved to $out"
 
 # Remove resources/modules from the state (not from the cloud): just rmstate ADDR...
 [group('State')]
 rmstate +ADDR:
     @{{ _confirm }} "Remove $* from the {{ TF_BIN }} state?"
-    {{ TF_BIN }} state rm "$@"
+    {{ _TF }} state rm "$@"
 
 # Remove everything from the state (not from the cloud)
 [group('State')]
@@ -481,19 +564,19 @@ rmstateall:
     set -euo pipefail
     {{ _say_fn }}
     {{ _confirm_fn }}
-    mapfile -t addrs < <({{ TF_BIN }} state list)
+    mapfile -t addrs < <({{ _TF }} state list)
     if [ "${#addrs[@]}" -eq 0 ]; then
         say '{{ YELLOW }}' "State is already empty."
         exit 0
     fi
     confirm "Remove all ${#addrs[@]} resources from the {{ TF_BIN }} state?"
-    {{ TF_BIN }} state rm "${addrs[@]}"
+    {{ _TF }} state rm "${addrs[@]}"
 
 # Move/rename an address in the state: just mvstate SRC DST
 [group('State')]
 mvstate SRC DST:
     @{{ _confirm }} "Move $1 to $2 in the {{ TF_BIN }} state?"
-    {{ TF_BIN }} state mv {{ quote(SRC) }} {{ quote(DST) }}
+    {{ _TF }} state mv {{ quote(SRC) }} {{ quote(DST) }}
 
 # Import existing infrastructure: just import ADDR ID
 [group('State')]
@@ -509,42 +592,42 @@ import ADDR ID:
 taint +ADDR:
     #!/usr/bin/env bash
     set -euo pipefail
-    for addr in "$@"; do {{ TF_BIN }} taint "$addr"; done
+    for addr in "$@"; do {{ _TF }} taint "$addr"; done
 
 # Remove the taint from resources: just untaint ADDR...
 [group('State')]
 untaint +ADDR:
     #!/usr/bin/env bash
     set -euo pipefail
-    for addr in "$@"; do {{ TF_BIN }} untaint "$addr"; done
+    for addr in "$@"; do {{ _TF }} untaint "$addr"; done
 
 # Taint every resource in a module: just taintm MODULE
 [group('State')]
 taintm MODULE:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ TF_BIN }} state list "module.$1" | while read -r addr; do {{ TF_BIN }} taint "$addr"; done
+    {{ _TF }} state list "module.$1" | while read -r addr; do {{ _TF }} taint "$addr"; done
 
 # Untaint every resource in a module: just untaintm MODULE
 [group('State')]
 untaintm MODULE:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ TF_BIN }} state list "module.$1" | while read -r addr; do {{ TF_BIN }} untaint "$addr"; done
+    {{ _TF }} state list "module.$1" | while read -r addr; do {{ _TF }} untaint "$addr"; done
 
 # Pick resources to taint with fzf (TAB for multi-select)
 [group('State')]
 taintfzf:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ TF_BIN }} state list | fzf --multi | while read -r addr; do {{ TF_BIN }} taint "$addr"; done
+    {{ _TF }} state list | fzf --multi | while read -r addr; do {{ _TF }} taint "$addr"; done
 
 # Pick resources to untaint with fzf (TAB for multi-select)
 [group('State')]
 untaintfzf:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ TF_BIN }} state list | fzf --multi | while read -r addr; do {{ TF_BIN }} untaint "$addr"; done
+    {{ _TF }} state list | fzf --multi | while read -r addr; do {{ _TF }} untaint "$addr"; done
 
 # Force-unlock the state: just unlock [LOCK_ID] (detects the lock ID when omitted)
 [group('State')]
@@ -556,14 +639,14 @@ unlock LOCK_ID="":
     id="${1:-}"
     if [ -z "$id" ]; then
         say '{{ YELLOW }}' "Looking for a state lock..."
-        id=$({{ TF_BIN }} plan -input=false -no-color -refresh=false -lock-timeout=0s 2>&1 | awk '/^ *ID: / {print $2; exit}' || true)
+        id=$({{ _TF }} plan -input=false -no-color -refresh=false -lock-timeout=0s 2>&1 | awk '{ for (i = 1; i < NF; i++) if ($i == "ID:") { print $(i + 1); exit } }' || true)
     fi
     if [ -z "$id" ]; then
         say '{{ GREEN }}' "No lock found."
         exit 0
     fi
     confirm "Force-unlock {{ TF_BIN }} state lock $id?"
-    {{ TF_BIN }} force-unlock -force "$id"
+    {{ _TF }} force-unlock -force "$id"
 
 ##########
 # Secrets (SOPS)
@@ -678,17 +761,17 @@ sops-decrypt FILE:
 # List workspaces
 [group('Workspaces')]
 ws:
-    {{ TF_BIN }} workspace list
+    {{ _TF }} workspace list
 
 # Switch to a workspace: just ws-select NAME
 [group('Workspaces')]
 ws-select NAME:
-    {{ TF_BIN }} workspace select {{ quote(NAME) }}
+    {{ _TF }} workspace select {{ quote(NAME) }}
 
 # Create and switch to a workspace: just ws-new NAME
 [group('Workspaces')]
 ws-new NAME:
-    {{ TF_BIN }} workspace new {{ quote(NAME) }}
+    {{ _TF }} workspace new {{ quote(NAME) }}
 
 ##########
 # Inspect
@@ -697,7 +780,7 @@ ws-new NAME:
 # Show outputs
 [group('Inspect')]
 output:
-    {{ TF_BIN }} output
+    {{ _TF }} output
 
 # Show the saved plan if there is one, otherwise the state
 [group('Inspect')]
@@ -705,29 +788,29 @@ show:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -f "{{ TF_PLAN_FILE }}" ]; then
-        {{ TF_BIN }} show "{{ TF_PLAN_FILE }}"
+        {{ _TF }} show "{{ _PLAN }}"
     else
-        {{ TF_BIN }} show
+        {{ _TF }} show
     fi
 
 # List providers and the modules that need them
 [group('Inspect')]
 providers:
-    {{ TF_BIN }} providers
+    {{ _TF }} providers
 
 # Show providers, workspaces, state, version and outputs
 [group('Inspect')]
 info:
     @{{ _say }} '{{ GREEN }}' "Providers:"
-    {{ TF_BIN }} providers
+    {{ _TF }} providers
     @{{ _say }} '{{ GREEN }}' "Workspaces:"
-    {{ TF_BIN }} workspace list
+    {{ _TF }} workspace list
     @{{ _say }} '{{ GREEN }}' "State:"
-    {{ TF_BIN }} state list
+    {{ _TF }} state list
     @{{ _say }} '{{ GREEN }}' "Version:"
-    {{ TF_BIN }} version
+    {{ _TF }} version
     @{{ _say }} '{{ GREEN }}' "Outputs:"
-    {{ TF_BIN }} output
+    {{ _TF }} output
 
 # Open the interactive console
 [group('Inspect')]
@@ -738,6 +821,56 @@ console:
     sops_prepare
     tf console "${SOPS_VAR_ARGS[@]}"
 
+# Render the saved plan as Markdown (counts, address table, full text plan) to stdout or PLAN_MD
+[group('Inspect')]
+plan-md:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    command -v jq >/dev/null 2>&1 || { say '{{ RED }}' "jq is not installed: https://jqlang.org" >&2; exit 1; }
+    plan="{{ _PLAN }}"
+    [ -f "$plan" ] || { say '{{ RED }}' "No saved plan ($plan). Run 'just plan' first." >&2; exit 1; }
+    out="{{ PLAN_MD }}"
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    # The table comes from the JSON plan (addresses and actions only, never values). The text plan
+    # in <details> comes from `show -no-color`, which masks sensitive values.
+    {
+        {{ _TF }} show -json "$plan" | jq -r --arg bin "$(basename "{{ TF_BIN }}")" --arg plan "{{ TF_PLAN_FILE }}" '
+            def kind:
+                .change.actions as $a
+                | if ($a | index("delete")) and ($a | index("create")) then "replace"
+                  elif $a == ["create"] then "create"
+                  elif $a == ["update"] then "update"
+                  elif $a == ["delete"] then "delete"
+                  elif $a == ["read"] then "read"
+                  else "no-op" end;
+            [(.resource_changes // [])[] | {kind: kind, address: .address}] as $rc
+            | ($rc | map(select(.kind != "no-op" and .kind != "read"))) as $changes
+            | def count($k): $rc | map(select(.kind == $k)) | length;
+            "### \($bin) plan `\($plan)`",
+            "",
+            "| Create | Update | Delete | Replace |",
+            "| ---: | ---: | ---: | ---: |",
+            "| \(count("create")) | \(count("update")) | \(count("delete")) | \(count("replace")) |",
+            "",
+            if ($changes | length) == 0 then "No resource changes."
+            else
+                "| Action | Address |",
+                "| --- | --- |",
+                ($changes[] | "| \(.kind) | `\(.address | gsub("\\|"; "\\|"))` |")
+            end'
+        printf '\n<details><summary>Full plan</summary>\n\n```text\n'
+        {{ _TF }} show -no-color "$plan"
+        printf '```\n\n</details>\n'
+    } >"$tmp"
+    if [ -n "$out" ]; then
+        cat "$tmp" >"$out"
+        say '{{ GREEN }}' "Plan summary written to $out" >&2
+    else
+        cat "$tmp"
+    fi
+
 # Render the dependency graph to graph.svg (needs graphviz)
 [group('Inspect')]
 graph:
@@ -745,7 +878,7 @@ graph:
     set -euo pipefail
     {{ _say_fn }}
     command -v dot >/dev/null 2>&1 || { say '{{ RED }}' "graphviz (dot) is not installed" >&2; exit 1; }
-    {{ TF_BIN }} graph | dot -Tsvg >graph.svg
+    {{ _TF }} graph | dot -Tsvg >graph.svg
     say '{{ GREEN }}' "Graph written to graph.svg"
 
 ##########
@@ -762,7 +895,7 @@ lint:
 [group('Quality & Security')]
 trivy:
     @{{ _say }} '{{ YELLOW }}' "Running trivy config..."
-    {{ _RUN }} -v "$PWD:/src:ro" {{ TRIVY_IMAGE }} config /src
+    {{ _RUN }} {{ _TRIVY_CACHE }} -v "$PWD:/src:ro" {{ TRIVY_IMAGE }} config /src
 
 # Deprecated: tfsec is now part of trivy, runs `trivy`
 [group('Quality & Security')]
@@ -801,6 +934,10 @@ megalint:
 [group('Quality & Security')]
 scan: lint trivy
 
+# Fast local gate for git hooks: fmt-check, validate, lint (tflint) and trivy
+[group('Quality & Security')]
+pre-commit: fmt-check validate lint trivy
+
 ##########
 # Docs & Visuals
 ##########
@@ -818,7 +955,7 @@ rover: init
     set -euo pipefail
     {{ _sops_fn }}
     sops_prepare
-    tmp_plan="rover.tfplan"
+    tmp_plan="$PWD/rover.tfplan"
     CLEANUP+=("$tmp_plan")
     tf plan -out="$tmp_plan" -parallelism={{ TF_PARALLELISM }} {{ TF_MORE_ARGS }} "${SOPS_VAR_ARGS[@]}"
     tf show -json "$tmp_plan" >plan.json
@@ -851,13 +988,13 @@ lock:
     set -euo pipefail
     platforms=()
     for p in {{ TF_LOCK_PLATFORMS }}; do platforms+=("-platform=$p"); done
-    {{ TF_BIN }} providers lock "${platforms[@]}"
+    {{ _TF }} providers lock "${platforms[@]}"
 
-# Remove .terraform, plan files, graph.svg, .infracost (lock file only with CLEAN_LOCK=yes)
+# Remove .terraform, .terragrunt-cache, plan files, graph.svg, .infracost (lock file only with CLEAN_LOCK=yes)
 [group('Maintenance')]
 clean:
-    @{{ _confirm }} "Remove .terraform, {{ TF_PLAN_FILE }}, plan.json, graph.svg and .infracost?"
-    rm -rf .terraform "{{ TF_PLAN_FILE }}" plan.json graph.svg .infracost
+    @{{ _confirm }} "Remove .terraform, .terragrunt-cache, {{ TF_PLAN_FILE }}, plan.json, graph.svg and .infracost?"
+    rm -rf .terraform .terragrunt-cache "{{ TF_PLAN_FILE }}" plan.json graph.svg .infracost
     if [ "{{ CLEAN_LOCK }}" = "yes" ]; then rm -f .terraform.lock.hcl; fi
 
 # Convert input.yaml (Kubernetes) into converted.tf with tfk8s
@@ -866,6 +1003,50 @@ tfk8s:
     @command -v tfk8s >/dev/null 2>&1 || { echo "tfk8s is not installed: https://github.com/jrhouston/tfk8s" >&2; exit 1; }
     tfk8s -f input.yaml -o converted.tf
 
+# Remove the trivy cache volume (TRIVY_CACHE_VOLUME)
+[group('Maintenance')]
+cache-clean:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    {{ _confirm_fn }}
+    if ! {{ CONTAINER_ENGINE }} volume inspect "{{ TRIVY_CACHE_VOLUME }}" >/dev/null 2>&1; then
+        say '{{ GREEN }}' "No {{ TRIVY_CACHE_VOLUME }} volume, nothing to do."
+        exit 0
+    fi
+    confirm "Remove the {{ CONTAINER_ENGINE }} volume {{ TRIVY_CACHE_VOLUME }} (trivy DB cache)?"
+    {{ CONTAINER_ENGINE }} volume rm "{{ TRIVY_CACHE_VOLUME }}"
+    say '{{ GREEN }}' "Removed {{ TRIVY_CACHE_VOLUME }}."
+
+# Install a git pre-commit hook that runs `just pre-commit` with this justfile
+[group('Maintenance')]
+hook-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || { say '{{ RED }}' "Not inside a git repository." >&2; exit 1; }
+    hook=$(git rev-parse --path-format=absolute --git-path hooks/pre-commit)
+    justfile="{{ justfile() }}"
+    rel="${justfile#"$root"/}"
+    if [ -e "$hook" ] && [ "{{ CONFIRM }}" != "yes" ]; then
+        say '{{ RED }}' "$hook already exists. Re-run with CONFIRM=yes to overwrite it." >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$hook")"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "# Installed by xxJust (just hook-install). Runs the pre-commit recipe of $rel."
+        echo 'set -euo pipefail'
+        echo 'root=$(git rev-parse --show-toplevel)'
+        if [ "$rel" = "$justfile" ]; then
+            printf 'exec "${JUST:-just}" --justfile %q pre-commit\n' "$justfile"
+        else
+            printf 'exec "${JUST:-just}" --justfile "$root/%s" pre-commit\n' "$rel"
+        fi
+    } >"$hook"
+    chmod +x "$hook"
+    say '{{ GREEN }}' "Installed $hook (runs 'just --justfile $rel pre-commit')."
+
 # Update this justfile (or the file it is imported from) to the latest release
 [group('Maintenance')]
 update-self:
@@ -873,10 +1054,37 @@ update-self:
     set -euo pipefail
     {{ _say_fn }}
     target="{{ source_file() }}"
-    tmp=$(mktemp)
-    trap 'rm -f "$tmp"' EXIT
-    say '{{ YELLOW }}' "Fetching {{ JUST_REPOSITORY }}..."
-    curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$tmp" "{{ JUST_REPOSITORY }}"
+    asset="{{ _ASSET }}"
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+    tmp="$tmpdir/$asset"
+    fetch() { curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$2" "$1"; }
+    case "{{ UPDATE_CHANNEL }}" in
+        release)
+            say '{{ YELLOW }}' "Fetching $asset and SHA256SUMS from {{ JUST_RELEASE_URL }}..."
+            fetch "{{ JUST_RELEASE_URL }}/$asset" "$tmp" || { say '{{ RED }}' "Could not download $asset, not updating." >&2; exit 1; }
+            fetch "{{ JUST_RELEASE_URL }}/SHA256SUMS" "$tmpdir/SHA256SUMS" || { say '{{ RED }}' "Could not download SHA256SUMS, not updating." >&2; exit 1; }
+            line=$(grep -E "^[0-9a-fA-F]{64}  \*?$asset\$" "$tmpdir/SHA256SUMS" | head -n1 || true)
+            if [ -z "$line" ]; then
+                say '{{ RED }}' "SHA256SUMS has no entry for $asset, not updating." >&2
+                exit 1
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi
+            if ! (cd "$tmpdir" && printf '%s\n' "$line" | "${sum[@]}" -c - >/dev/null 2>&1); then
+                say '{{ RED }}' "Checksum mismatch for $asset, not updating." >&2
+                exit 1
+            fi
+            say '{{ GREEN }}' "Checksum OK."
+            ;;
+        master)
+            say '{{ YELLOW }}' "UPDATE_CHANNEL=master: fetching the unreleased file from {{ JUST_REPOSITORY }} (no checksum)."
+            fetch "{{ JUST_REPOSITORY }}" "$tmp"
+            ;;
+        *)
+            say '{{ RED }}' "UPDATE_CHANNEL must be release or master, not '{{ UPDATE_CHANNEL }}'." >&2
+            exit 1
+            ;;
+    esac
     getver() { grep '^JUST_VERSION := ' "$1" | head -n1 | sed 's/.*:= *"\(.*\)"/\1/'; }
     new=$(getver "$tmp" || true)
     if [ ! -s "$tmp" ] || [ -z "$new" ]; then

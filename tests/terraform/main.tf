@@ -1,5 +1,9 @@
 # Provider-free fixture for the CI smoke test. Works with Terraform >= 1.5 and OpenTofu >= 1.6.
 
+terraform {
+  required_version = ">= 1.5"
+}
+
 variable "greeting" {
   type    = string
   default = "hello"

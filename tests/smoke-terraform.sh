@@ -33,6 +33,12 @@ j fmt-check
 j validate
 j plan
 [ -f tfplan ] || fail "plan did not write tfplan"
+j plan-md >plan.md
+grep -q '^| 3 | 0 | 0 | 0 |$' plan.md || fail "plan-md counts are wrong"
+grep -q '^| create | `terraform_data.hello` |$' plan.md || fail "plan-md table is missing terraform_data.hello"
+grep -q '<details><summary>Full plan</summary>' plan.md || fail "plan-md has no full plan"
+PLAN_MD=plan-file.md j plan-md
+cmp -s plan.md plan-file.md || fail "PLAN_MD output differs from stdout"
 j apply
 [ ! -f tfplan ] || fail "apply did not remove tfplan"
 [ "$("$TF_BIN" output -raw message)" = "hello world" ] || fail "unexpected output"
@@ -73,6 +79,9 @@ if command -v sops >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; the
     j plan 2>&1 | tee plan.log
     if grep -q 's3cr3t-from-sops' plan.log; then fail "secret leaked into the plan output"; fi
     grep -q 'holds the decrypted secrets' plan.log || fail "missing plan file warning"
+    j plan-md >plan.md
+    grep -q 'sensitive value' plan.md || fail "plan-md does not show the masked secret"
+    if grep -q 's3cr3t-from-sops' plan.md; then fail "secret leaked into plan-md"; fi
     j apply
     [ "$("$TF_BIN" output -raw api_token)" = "s3cr3t-from-sops" ] || fail "api_token was not taken from secrets.sops.tfvars"
     j sops-decrypt secrets.sops.tfvars | grep -q 's3cr3t-from-sops' || fail "sops-decrypt failed"
