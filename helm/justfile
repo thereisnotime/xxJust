@@ -786,7 +786,7 @@ update-self:
             say '{{ GREEN }}' "Checksum ok."
             ;;
         master)
-            say '{{ YELLOW }}' "UPDATE_CHANNEL=master: fetching {{ JUST_REPOSITORY }} without checksum verification."
+            say '{{ YELLOW }}' "UPDATE_CHANNEL=master: fetching the unreleased file from {{ JUST_REPOSITORY }} (no checksum)."
             dl "{{ JUST_REPOSITORY }}" "$tmp/$asset" || fail "Download failed"
             ;;
         *)
