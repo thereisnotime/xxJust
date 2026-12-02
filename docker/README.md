@@ -9,6 +9,7 @@ Same recipes as the [xxMake docker Makefile](https://github.com/thereisnotime/xx
 - [Recipes](#recipes)
 - [Variables](#variables)
 - [Podman notes](#podman-notes)
+- [Git hooks and pre-commit](#git-hooks-and-pre-commit)
 - [Update and import](#update-and-import)
 - [Migrating from 1.x](#migrating-from-1x)
 
@@ -40,7 +41,8 @@ flowchart LR
     scan --> tag["just tag"] --> push["just push<br/>IMAGE_TAG + git SHA"]
     sbom --> tag
 
-    build --> run["just run / build-run"]
+    hook["git commit<br/>just pre-commit"] --> lint
+    build --> run["just run / build-run<br/>+ RUN_ARGS"]
     build --> shell["just shell"]
     run --> exec["just exec"]
     build --> dive["just dive<br/>layer efficiency"]
@@ -56,7 +58,7 @@ flowchart LR
     class build build
     class run,shell,exec run
     class tag,push registry
-    class lint,test,scan,sbom,dive quality
+    class lint,test,scan,sbom,dive,hook quality
     class up,logs,down compose
 ```
 
@@ -81,7 +83,7 @@ flowchart TB
     subgraph QS["Quality & Security"]
         direction LR
         q1["lint"] ~~~ q2["megalint"] ~~~ q3["test"] ~~~ q4["trivy / scan"]
-        q5["sbom"] ~~~ q6["dive"] ~~~ q7["history"] ~~~ q8["size"]
+        q5["sbom"] ~~~ q6["dive"] ~~~ q7["history"] ~~~ q8["size"] ~~~ q9["pre-commit"]
     end
     subgraph Compose
         direction LR
@@ -89,7 +91,8 @@ flowchart TB
     end
     subgraph Maintenance
         direction LR
-        m1["clean"] ~~~ m2["prune"] ~~~ m3["version"] ~~~ m4["req"] ~~~ m5["update-self"] ~~~ m6["help"]
+        m1["clean"] ~~~ m2["prune"] ~~~ m3["cache-clean"] ~~~ m4["version"] ~~~ m5["req"]
+        m6["hook-install"] ~~~ m7["update-self"] ~~~ m8["help"]
     end
 
     Build ~~~ Run ~~~ Registry ~~~ QS ~~~ Compose ~~~ Maintenance
@@ -104,9 +107,9 @@ flowchart TB
     class b1,b2,b3,b4 build
     class r1,r2,r3,r4 run
     class g1,g2,g3,g4 registry
-    class q1,q2,q3,q4,q5,q6,q7,q8 quality
+    class q1,q2,q3,q4,q5,q6,q7,q8,q9 quality
     class c1,c2,c3,c4 compose
-    class m1,m2,m3,m4,m5,m6 maint
+    class m1,m2,m3,m4,m5,m6,m7,m8 maint
 ```
 
 Recipes marked ⚠️ ask for confirmation first; `CONFIRM=yes` skips the prompt.
@@ -126,9 +129,9 @@ With podman, `build-multi` creates a manifest list named `REGISTRY/IMAGE_NAME:IM
 
 | Recipe | What it does | Example |
 | --- | --- | --- |
-| `run [CMD...]` | runs the image as `CONTAINER_NAME` and removes it on exit | `just run sh -c 'id'` |
-| `build-run [CMD...]` | build, then run | `just build-run` |
-| `shell` | new container with `--entrypoint sh` | `just shell` |
+| `run [CMD...]` | runs the image as `CONTAINER_NAME` with `RUN_ARGS` and removes it on exit | `just RUN_ARGS="-p 8080:80 -e DEBUG=1" run` |
+| `build-run [CMD...]` | build, then run (with `RUN_ARGS`) | `just build-run` |
+| `shell` | new container with `--entrypoint sh` (with `RUN_ARGS`) | `just RUN_ARGS="-v ./data:/data" shell` |
 | `exec [CMD...]` | exec into the running `CONTAINER_NAME` (default `sh`) | `just exec ps aux` |
 
 ### Registry
@@ -140,6 +143,13 @@ With podman, `build-multi` creates a manifest list named `REGISTRY/IMAGE_NAME:IM
 | `push` | tag, then push both tags | `just REGISTRY=ghcr.io IMAGE_NAME=me/app push` |
 | `pull` | pull `REGISTRY/IMAGE_NAME:IMAGE_TAG` and tag it locally | `just pull` |
 
+A local registry without TLS (for example `registry:2` on `localhost:5000`): docker allows `localhost` out of the box, podman wants `REGISTRY_TLS_VERIFY=false`, which adds `--tls-verify=false` to `login`, `push` and `pull` (docker ignores the setting):
+
+```bash
+podman run -d --name registry -p 5000:5000 docker.io/library/registry:2
+just REGISTRY=localhost:5000/team REGISTRY_TLS_VERIFY=false build push
+```
+
 ### Quality & Security
 
 | Recipe | What it does | Example |
@@ -147,11 +157,12 @@ With podman, `build-multi` creates a manifest list named `REGISTRY/IMAGE_NAME:IM
 | `lint` | hadolint on `DOCKERFILE` (picks up `.hadolint.yaml`) | `just lint` |
 | `megalint` | MegaLinter on the whole git repo (slow) | `just megalint` |
 | `test` | container-structure-test with `tests/test.yml` | `just test` |
-| `trivy` / `scan` | vulnerability scan of the image | `just scan` |
+| `trivy` / `scan` | vulnerability scan of the image (DB cached in `TRIVY_CACHE_VOLUME`) | `just scan` |
 | `sbom` | CycloneDX SBOM to `sbom.cdx.json` | `just sbom` |
 | `dive` | layer efficiency check in CI mode | `just dive` |
 | `history` | layer history | `just history` |
 | `size` | image size | `just size` |
+| `pre-commit` | fast gate for git hooks: `lint` (hadolint) | `just pre-commit` |
 
 A minimal `tests/test.yml`:
 
@@ -181,9 +192,11 @@ All of them use `CONTAINER_ENGINE compose -f COMPOSE_FILE`.
 | --- | --- | --- |
 | `clean` ⚠️ | removes the tags this file creates (local, registry and SHA tags) | `just clean` |
 | `prune` ⚠️ | removes dangling images and stopped containers | `CONFIRM=yes just prune` |
+| `cache-clean` ⚠️ | removes the trivy cache volume (`TRIVY_CACHE_VOLUME`); `clean` and `prune` leave it alone | `just cache-clean` |
 | `version` | justfile and engine versions | `just version` |
 | `req` | checks the engine, its socket, git and curl | `just req` |
-| `update-self` | updates this justfile, or the imported one | `just update-self` |
+| `hook-install` | writes `.git/hooks/pre-commit` that runs `just pre-commit` with this justfile; won't overwrite an existing hook without `CONFIRM=yes` | `just hook-install` |
+| `update-self` | updates this justfile, or the imported one, from the latest release (checksum verified) | `just update-self` |
 | `help` | same as `just` | `just help` |
 
 ## Variables
@@ -202,6 +215,12 @@ Set them in the environment, in `.env`, or on the command line (`just NAME=value
 | `GIT_SHA` | `git rev-parse --short HEAD` | extra tag and revision label; empty outside git |
 | `COMPOSE_FILE` | `compose.yaml` | compose file |
 | `CONTAINER_NAME` | `IMAGE_NAME` | container name for `run` and `exec` |
+| `RUN_ARGS` | empty | extra flags for `run`, `build-run` and `shell` (ports, env, volumes), e.g. `-p 8080:80 -e X=1` |
+| `REGISTRY_TLS_VERIFY` | `true` | `false` adds `--tls-verify=false` to podman `login`/`push`/`pull`; ignored by docker |
+| `TRIVY_CACHE_VOLUME` | `xx-trivy-cache` | named volume mounted at `/root/.cache/trivy` for `trivy` and `sbom`, shared with the terraform and helm files |
+| `UPDATE_CHANNEL` | `release` | `release` = latest GitHub release, checksum verified; `master` = raw file from master, no checksum |
+| `JUST_RELEASE_URL` | `https://github.com/thereisnotime/xxJust/releases/latest/download` | where `update-self` gets `docker.justfile` and `SHA256SUMS` |
+| `JUST_REPOSITORY` | raw `master` URL of this file | what `UPDATE_CHANNEL=master` downloads |
 | `CONTAINER_ENGINE` | `podman` if on PATH, else `docker` | engine |
 | `CONTAINER_SOCK` | podman: `$XDG_RUNTIME_DIR/podman/podman.sock` (or `/run/podman/podman.sock`); docker: `/var/run/docker.sock` | engine socket for tools that need it |
 | `CONFIRM` | `no` | `yes` skips confirmation prompts |
@@ -224,10 +243,25 @@ Set them in the environment, in `.env`, or on the command line (`just NAME=value
 - `trivy`, `sbom` and `dive` don't need the socket with podman: the image is saved to a tar in a temp dir and scanned from there.
 - Local podman images are named `localhost/IMAGE_NAME:TAG`; the recipes refer to them as `IMAGE_NAME:TAG`, which podman resolves.
 - Tool containers run with `--security-opt label=disable`, so mounts work on SELinux hosts without relabeling your files.
+- `trivy` and `sbom` keep the vulnerability DB in the `xx-trivy-cache` volume, so only the first scan downloads it. `just cache-clean` drops it.
+- `just up/down/ps/logs` use `podman compose`, which needs a compose provider (docker-compose or podman-compose) and the podman socket.
+
+## Git hooks and pre-commit
+
+`just pre-commit` runs hadolint on `DOCKERFILE`. `just hook-install` writes `.git/hooks/pre-commit` so it runs before every commit (it won't replace an existing hook without `CONFIRM=yes`). With the [pre-commit framework](https://pre-commit.com) use the `xxjust-docker` hook from this repo:
+
+```yaml
+repos:
+  - repo: https://github.com/thereisnotime/xxJust
+    rev: v2.1.0
+    hooks:
+      - id: xxjust-docker
+        args: [--justfile, images/api/justfile, pre-commit]
+```
 
 ## Update and import
 
-`just update-self` downloads the latest release, checks it, compares versions with `sort -V`, and replaces the file only when it is newer. If you import the file from a stub (`import '../justfiles/docker.just'`), the imported file is the one that gets updated. GitHub caches raw files for about 5 minutes.
+`just update-self` downloads `docker.justfile` and `SHA256SUMS` from the latest GitHub release, verifies the checksum, compares versions with `sort -V`, and replaces the file only when it is newer. Without a matching checksum it stops and changes nothing. `UPDATE_CHANNEL=master` takes the raw file from master instead, without a checksum. If you import the file from a stub (`import '../justfiles/docker.just'`), the imported file is the one that gets updated. The [terraform README](../terraform/README.md#update-and-import) has a diagram of the flow.
 
 ## Migrating from 1.x
 
@@ -237,4 +271,4 @@ Set them in the environment, in `.env`, or on the command line (`just NAME=value
 - **`dive`** analyzes the image you built instead of rebuilding it.
 - **`clean`** actually removes the image tags now, after asking.
 - **New:** `build-nc`, `build-multi`, `shell`, `exec`, `login`, `tag`, `sbom`, `history`, `size`, `scan`, compose recipes, `prune`, `version`, `req`.
-- **Old clients update fine:** a 1.x `update-self` reads `JUST_VERSION := "2.0.0"` correctly and upgrades.
+- **Old clients update fine:** a 1.x or 2.0 `update-self` reads the `JUST_VERSION` line from the master branch and upgrades; from 2.1 on, updates come from verified releases.
