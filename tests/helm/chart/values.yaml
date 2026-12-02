@@ -1,0 +1,27 @@
+# -- Number of nginx pods
+replicaCount: 1
+
+image:
+  # -- nginx-unprivileged image (listens on 8080 as a non-root user)
+  repository: docker.io/nginxinc/nginx-unprivileged
+  # -- Image tag
+  tag: 1.31.7-alpine
+  # -- Pull policy
+  pullPolicy: IfNotPresent
+
+# -- Text served by the ConfigMap-backed test page
+message: hello from xxJust
+
+service:
+  # -- Service port
+  port: 8080
+
+secret:
+  # -- API token stored in a Secret (set it in secrets.sops.yaml)
+  apiToken: not-set
+
+testImage:
+  # -- Image of the helm test pod
+  repository: docker.io/library/busybox
+  # -- Image tag of the helm test pod
+  tag: 1.38.0

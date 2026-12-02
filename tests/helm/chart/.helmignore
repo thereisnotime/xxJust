@@ -1,0 +1,9 @@
+*.sops.yaml
+*.enc.yaml
+secrets*.yaml
+.sops.yaml
+.env
+justfile
+dist/
+keys/
+*.log
