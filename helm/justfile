@@ -491,7 +491,10 @@ test:
     {{ _helm_fn }}
     require_ctx
     banner
-    hc test "$RELEASE" --logs --timeout {{ HELM_TIMEOUT }}
+    # Helm 3 fails --logs when the chart deletes its test pod on success, so only Helm 4 gets it.
+    logs=()
+    if [ "$(helm_major)" -ge 4 ] 2>/dev/null; then logs=(--logs); fi
+    hc test "$RELEASE" "${logs[@]}" --timeout {{ HELM_TIMEOUT }}
 
 ##########
 # Secrets (SOPS)
@@ -775,7 +778,7 @@ update-self:
             base="{{ JUST_RELEASE_URL }}"
             say '{{ YELLOW }}' "Fetching $base/$asset..."
             dl "$base/$asset" "$tmp/$asset" || fail "Download of $asset failed"
-            dl "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "SHA256SUMS is missing from the release"
+            dl "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "Could not download SHA256SUMS, not updating."
             line=$(awk -v a="$asset" '$2 == a || $2 == "*" a' "$tmp/SHA256SUMS" | head -n1)
             [ -n "$line" ] || fail "SHA256SUMS has no entry for $asset"
             if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi
