@@ -1,0 +1,103 @@
+name: Helm
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  JUST_VERSION: "1.59.0"
+  SOPS_VERSION: "3.13.3"
+  AGE_VERSION: "1.4.0"
+  KIND_VERSION: "v0.33.0"
+  HELM_DIFF_VERSION: "3.15.15"
+
+jobs:
+  lint:
+    name: Lint helm justfile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Check formatting and list recipes
+        run: |
+          set -euo pipefail
+          just --justfile helm/justfile --fmt --check --unstable
+          just --justfile helm/justfile --list
+
+      - name: Shellcheck the smoke test
+        run: shellcheck tests/helm/smoke.sh
+
+  smoke:
+    name: Helm smoke (Helm ${{ matrix.helm }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        helm: ["3.22.1", "4.3.2"]
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    env:
+      CONTAINER_ENGINE: docker
+      KUBE_CONTEXT: kind-xxjust-test
+      CHART_REGISTRY: localhost:5000/charts
+      REQUIRE_SOPS: "yes"
+      NO_COLOR: "1"
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v${{ matrix.helm }}
+
+      - name: Install the helm-diff plugin
+        run: |
+          set -euo pipefail
+          verify=()
+          # Helm 4 verifies plugin signatures by default and helm-diff is not signed
+          if helm version --short | grep -q '^v4'; then verify=(--verify=false); fi
+          helm plugin install https://github.com/databus23/helm-diff --version "v${HELM_DIFF_VERSION}" "${verify[@]}"
+          helm plugin list
+
+      - name: Install sops and age
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64"
+          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.checksums.txt"
+          grep " sops-v${SOPS_VERSION}.linux.amd64\$" "sops-v${SOPS_VERSION}.checksums.txt" | sha256sum -c -
+          sudo install -m 0755 "sops-v${SOPS_VERSION}.linux.amd64" /usr/local/bin/sops
+          curl -fsSL "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz" | tar -xz
+          sudo install -m 0755 age/age age/age-keygen /usr/local/bin/
+          sops --version
+          age --version
+
+      - name: Create a kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          cluster_name: xxjust-test
+
+      - name: Smoke test
+        env:
+          # The scanners pull big images; one matrix leg is enough
+          RUN_SCANNERS: ${{ startsWith(matrix.helm, '4.') && 'yes' || 'no' }}
+        run: tests/helm/smoke.sh
