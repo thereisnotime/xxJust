@@ -33,6 +33,7 @@ j fmt-check
 j validate
 j plan
 [ -f tfplan ] || fail "plan did not write tfplan"
+# shellcheck disable=SC2016 # the backticks are Markdown
 j plan-md | grep '^| create | `terraform_data.network` |$' >/dev/null || fail "plan-md did not list terraform_data.network"
 j apply
 [ ! -f tfplan ] || fail "apply did not remove tfplan"

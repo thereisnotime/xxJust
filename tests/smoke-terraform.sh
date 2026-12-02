@@ -35,6 +35,7 @@ j plan
 [ -f tfplan ] || fail "plan did not write tfplan"
 j plan-md >plan.md
 grep -q '^| 3 | 0 | 0 | 0 |$' plan.md || fail "plan-md counts are wrong"
+# shellcheck disable=SC2016 # the backticks are Markdown
 grep -q '^| create | `terraform_data.hello` |$' plan.md || fail "plan-md table is missing terraform_data.hello"
 grep -q '<details><summary>Full plan</summary>' plan.md || fail "plan-md has no full plan"
 PLAN_MD=plan-file.md j plan-md

@@ -9,12 +9,17 @@ permissions:
 
 env:
   JUST_VERSION: "1.59.0"
+  TERRAFORM_VERSION: "1.17.2"
+  TOFU_VERSION: "1.13.11"
+  TERRAGRUNT_VERSION: "1.2.3"
   SOPS_VERSION: "3.13.3"
   AGE_VERSION: "1.4.0"
+  PRE_COMMIT_VERSION: "4.7.0"
+  ACTIONLINT_VERSION: "1.7.12"
 
 jobs:
   lint:
-    name: Lint justfiles
+    name: Lint justfiles, scripts and workflows
     runs-on: ubuntu-latest
     steps:
       - name: Check out the code
@@ -35,8 +40,93 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: Shellcheck the test scripts
+        run: shellcheck tests/*.sh
+
+      - name: Lint the workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo "docker.io/rhysd/actionlint:${ACTIONLINT_VERSION}" -color
+
+      - name: update-self against a fake release
+        run: tests/smoke-update-self.sh
+
+  parity:
+    name: Parity with xxMake
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out xxJust
+        uses: actions/checkout@v7
+        with:
+          path: xxjust
+
+      - name: Check out xxMake
+        uses: actions/checkout@v7
+        with:
+          repository: thereisnotime/xxMake
+          path: xxmake
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Compare targets and variables
+        run: xxjust/tests/parity.sh xxmake xxjust
+
   terraform:
     name: Terraform smoke (${{ matrix.tf_bin }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tf_bin: [terraform, tofu]
+    env:
+      TF_BIN: ${{ matrix.tf_bin }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Install Terraform
+        if: matrix.tf_bin == 'terraform'
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Install OpenTofu
+        if: matrix.tf_bin == 'tofu'
+        uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
+
+      - name: Install sops and age
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64"
+          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.checksums.txt"
+          grep " sops-v${SOPS_VERSION}.linux.amd64\$" "sops-v${SOPS_VERSION}.checksums.txt" | sha256sum -c -
+          sudo install -m 0755 "sops-v${SOPS_VERSION}.linux.amd64" /usr/local/bin/sops
+          curl -fsSL "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz" | tar -xz
+          sudo install -m 0755 age/age age/age-keygen /usr/local/bin/
+          sops --version
+          age --version
+
+      - name: Smoke test (with SOPS and plan-md)
+        env:
+          REQUIRE_SOPS: "yes"
+        run: tests/smoke-terraform.sh
+
+      - name: Unlock a real stale lock (http backend)
+        run: tests/smoke-unlock.sh
+
+  terragrunt:
+    name: Terragrunt smoke (${{ matrix.tf_bin }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -55,40 +145,74 @@ jobs:
         if: matrix.tf_bin == 'terraform'
         uses: hashicorp/setup-terraform@v4
         with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
 
       - name: Install OpenTofu
         if: matrix.tf_bin == 'tofu'
         uses: opentofu/setup-opentofu@v2
         with:
+          tofu_version: ${{ env.TOFU_VERSION }}
           tofu_wrapper: false
 
-      - name: Install sops and age
+      - name: Install terragrunt
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64"
-          curl -fsSLO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.checksums.txt"
-          grep " sops-v${SOPS_VERSION}.linux.amd64\$" "sops-v${SOPS_VERSION}.checksums.txt" | sha256sum -c -
-          sudo install -m 0755 "sops-v${SOPS_VERSION}.linux.amd64" /usr/local/bin/sops
-          curl -fsSL "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz" | tar -xz
-          sudo install -m 0755 age/age age/age-keygen /usr/local/bin/
-          sops --version
-          age --version
+          base="https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION}"
+          curl -fsSLO "$base/terragrunt_linux_amd64"
+          curl -fsSLO "$base/SHA256SUMS"
+          grep ' terragrunt_linux_amd64$' SHA256SUMS | sha256sum -c -
+          sudo install -m 0755 terragrunt_linux_amd64 /usr/local/bin/terragrunt
+          terragrunt --version
 
-      - name: Smoke test
+      - name: Single unit and run-all
         env:
-          TF_BIN: ${{ matrix.tf_bin }}
-          REQUIRE_SOPS: "yes"
-        run: tests/smoke-terraform.sh
+          TG_TF_PATH: ${{ matrix.tf_bin }}
+        run: tests/smoke-terragrunt.sh
+
+  hooks:
+    name: pre-commit and hook-install
+    runs-on: ubuntu-latest
+    env:
+      CONTAINER_ENGINE: docker
+      TF_BIN: terraform
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Install pre-commit
+        run: pipx install "pre-commit==${PRE_COMMIT_VERSION}"
+
+      - name: Git hook and pre-commit framework
+        run: tests/smoke-hooks.sh
 
   docker:
     name: Docker smoke
     runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
     env:
       CONTAINER_ENGINE: docker
       IMAGE_NAME: xxjust-test
       NO_COLOR: "1"
+    defaults:
+      run:
+        working-directory: tests/docker
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
@@ -99,11 +223,68 @@ jobs:
           just-version: ${{ env.JUST_VERSION }}
 
       - name: Lint, build and test the fixture image
-        working-directory: tests/docker
         run: |
           set -euo pipefail
           cp ../../docker/justfile justfile
-          just lint
+          just pre-commit
           just build
           just test
           just size
+
+      - name: RUN_ARGS reaches run, build-run and shell
+        run: |
+          set -euo pipefail
+          [ "$(RUN_ARGS='-e GREETING=run' just run sh -c "echo \$GREETING")" = run ]
+          RUN_ARGS='-e GREETING=build-run' just build-run sh -c "echo \$GREETING" | tail -n1 | grep -x build-run
+          # shell wants a TTY, so give it one with script(1)
+          printf '%s\n' "echo shell=\$GREETING" exit | script -qec "RUN_ARGS='-e GREETING=sh' just shell" /dev/null | tr -d '\r' | grep -x 'shell=sh'
+
+      - name: trivy and sbom share the cache volume
+        run: |
+          set -euo pipefail
+          just trivy
+          docker volume inspect xx-trivy-cache >/dev/null
+          just trivy 2>&1 | tee trivy2.log
+          if grep -q 'Downloading vulnerability DB' trivy2.log; then echo "second run downloaded the DB again" >&2; exit 1; fi
+          just sbom
+          jq -e '.bomFormat == "CycloneDX"' sbom.cdx.json
+          CONFIRM=yes just clean
+          docker volume inspect xx-trivy-cache >/dev/null
+          CONFIRM=yes just cache-clean
+          if docker volume inspect xx-trivy-cache >/dev/null 2>&1; then echo "cache-clean left the volume" >&2; exit 1; fi
+
+      - name: tag, push, pull and run against a local registry
+        env:
+          REGISTRY: localhost:5000/xx
+        run: |
+          set -euo pipefail
+          just build
+          just tag push
+          curl -fsS http://localhost:5000/v2/xx/xxjust-test/tags/list | jq -e --arg sha "$(git rev-parse --short HEAD)" '.tags | index("latest") and index($sha)'
+          CONFIRM=yes just clean
+          just pull
+          just run | grep -x 'hello from xxJust'
+
+      - name: Compose up, ps, logs, down
+        run: |
+          set -euo pipefail
+          just up
+          for _ in $(seq 30); do
+            [ "$(docker inspect -f '{{ .State.Health.Status }}' xxjust-test-hello-1)" = healthy ] && break
+            sleep 2
+          done
+          just ps | grep healthy
+          # logs follows the stack, so stop it after a few seconds and check what it printed
+          timeout 5 just logs >logs.txt || true
+          grep 'hello from xxJust' logs.txt
+          just down
+          [ -z "$(docker ps -aq --filter name=xxjust-test-hello)" ]
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: build-multi for amd64 and arm64
+        run: just build-multi
