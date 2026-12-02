@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Every justfile carries the tag's version
+        run: |
+          set -euo pipefail
+          want="${TAG#v}"
+          fail=0
+          for c in terraform docker helm; do
+            f="$c/justfile"
+            if [ ! -f "$f" ]; then
+              echo "::error file=$f::$f is missing"
+              fail=1
+              continue
+            fi
+            have=$(sed -n 's/^JUST_VERSION := "\(.*\)"$/\1/p' "$f" | head -n1)
+            if [ "$have" != "$want" ]; then
+              echo "::error file=$f::JUST_VERSION is '${have}', the tag says '${want}'"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+      - name: Build the assets and SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for c in terraform docker helm; do
+            cp "$c/justfile" "dist/$c.justfile"
+          done
+          (cd dist && sha256sum ./*.justfile | sed 's#  \./#  #' >SHA256SUMS)
+          cat dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          want="${TAG#v}"
+          # The section starts at "## <version>" (optionally "## <version> - <date>") and ends at the next "## "
+          awk -v v="$want" '
+            /^## / { if (found) exit; split($0, h, " "); if (h[2] == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md >notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error file=CHANGELOG.md::no '## ${want}' section in CHANGELOG.md"
+            exit 1
+          fi
+          cat notes.md
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md --verify-tag
