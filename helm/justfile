@@ -1,0 +1,809 @@
+#########################################
+# TINT - Helm Justfile
+# https://github.com/thereisnotime/xxJust
+#########################################
+
+# Live updates (see `just update-self`)
+JUST_REPOSITORY := env("JUST_REPOSITORY", "https://raw.githubusercontent.com/thereisnotime/xxJust/master/helm/justfile")
+JUST_VERSION := "2.1.0"
+
+# release (latest GitHub release, checksum verified) or master (raw file from the master branch, no checksum)
+UPDATE_CHANNEL := env("UPDATE_CHANNEL", "release")
+
+# Where release assets (helm.justfile, SHA256SUMS) are downloaded from
+JUST_RELEASE_URL := env("JUST_RELEASE_URL", "https://github.com/thereisnotime/xxJust/releases/latest/download")
+
+# Load .env if it exists. Every variable below can be overridden from the
+# environment, from .env or on the command line (`just NAMESPACE=web install`).
+set dotenv-load
+set shell := ["bash", "-euo", "pipefail", "-c"]
+set positional-arguments
+
+# Helm 3 or 4
+HELM_BIN := env("HELM_BIN", "helm")
+
+# Chart directory, or a chart reference (oci://..., repo/name)
+CHART := env("CHART", ".")
+
+# Release name. Defaults to the name in Chart.yaml, then to the chart directory (or reference) name
+RELEASE := env("RELEASE", if _CHART_NAME =~ '^[A-Za-z0-9._-]+$' { _CHART_NAME } else { _CHART_BASENAME })
+NAMESPACE := env("NAMESPACE", "default")
+
+# kube context for every recipe that talks to a cluster. No default: the current context is never used.
+KUBE_CONTEXT := env("KUBE_CONTEXT", "")
+
+# Extra values files, space-separated, passed as -f in order (encrypted ones are decrypted first).
+# values.yaml next to the justfile is always used first when it exists.
+VALUES_FILES := env("VALUES_FILES", "")
+
+# Helm's own --timeout for install, rollback, uninstall and test
+HELM_TIMEOUT := env("HELM_TIMEOUT", "5m")
+
+# Hard limit for every cluster call (coreutils timeout), so an unreachable API can't hang forever
+HELM_CMD_TIMEOUT := env("HELM_CMD_TIMEOUT", "300s")
+
+# Extra flags for template, diff, dry-run and install, e.g. "--version 1.2.3 --set image.tag=dev"
+HELM_MORE_ARGS := env("HELM_MORE_ARGS", "")
+
+# OCI registry for push and registry-login, e.g. ghcr.io/me/charts
+CHART_REGISTRY := env("CHART_REGISTRY", "")
+
+# Extra flags for push and registry-login, e.g. --plain-http for a local registry
+HELM_REGISTRY_ARGS := env("HELM_REGISTRY_ARGS", "")
+
+# Kubernetes version kubeconform validates against
+KUBECONFORM_K8S_VERSION := env("KUBECONFORM_K8S_VERSION", "1.37.0")
+
+# Directory `template` renders into. Empty = stdout
+OUT := env("OUT", "")
+
+# yes skips the confirmation prompt of dangerous recipes
+CONFIRM := env("CONFIRM", "no")
+
+# yes makes `clean` also remove the downloaded dependencies (charts/*.tgz)
+CLEAN_DEPS := env("CLEAN_DEPS", "no")
+
+# SOPS: auto (decrypt when encrypted values files are found), true (required) or false (off)
+export SOPS_DECRYPT := env("SOPS_DECRYPT", "auto")
+
+# Encrypted values files. Empty = auto-detect *.sops.yaml, *.enc.yaml and secrets*.yaml carrying sops metadata
+export SOPS_VALUES_FILES := env("SOPS_VALUES_FILES", "")
+
+# podman if it is on PATH, otherwise docker
+CONTAINER_ENGINE := env("CONTAINER_ENGINE", `command -v podman >/dev/null 2>&1 && echo podman || echo docker`)
+
+# Tool images, bump them here
+KUBECONFORM_IMAGE := env("KUBECONFORM_IMAGE", "ghcr.io/yannh/kubeconform:v0.8.0")
+TRIVY_IMAGE := env("TRIVY_IMAGE", "docker.io/aquasec/trivy:0.77.0")
+CHECKOV_IMAGE := env("CHECKOV_IMAGE", "docker.io/bridgecrew/checkov:3")
+HELMDOCS_IMAGE := env("HELMDOCS_IMAGE", "docker.io/jnorwood/helm-docs:v1.15.1")
+
+# Named volume for the trivy DB and check bundle, shared with the other xxJust files
+TRIVY_CACHE_VOLUME := env("TRIVY_CACHE_VOLUME", "xx-trivy-cache")
+
+# Colors. They are dropped at print time when NO_COLOR is set or stdout is not a terminal.
+GREEN := '\033[0;32m'
+YELLOW := '\033[0;33m'
+RED := '\033[0;31m'
+DEFAULT := '\033[0m'
+
+# Internal helpers
+_ASSET := "helm.justfile"
+_CHART_YAML := justfile_directory() / CHART / "Chart.yaml"
+_CHART_NAME := if path_exists(_CHART_YAML) == "true" { replace_regex("\n" + read(_CHART_YAML), '(?s)\A.*?\nname:[ \t]*["\x27]?([A-Za-z0-9._-]+).*\z', '$1') } else { "" }
+_CHART_BASENAME := replace_regex(lowercase(file_name(if path_exists(justfile_directory() / CHART) == "true" { justfile_directory() / CHART } else { CHART })), '[^a-z0-9.-]', '-')
+_RUN := CONTAINER_ENGINE + " run --rm --security-opt label=disable"
+
+# values.yaml (when present) followed by VALUES_FILES, without duplicates
+_VALUES_FILES := trim(replace_regex(if path_exists(justfile_directory() / "values.yaml") == "true" { "values.yaml " + replace_regex(" " + VALUES_FILES + " ", '\s+values\.yaml(\s)', '$1') } else { VALUES_FILES }, '\s+', ' '))
+
+# docker runs tools as root, so files they write would end up owned by root. Rootless podman maps root to you.
+_USER := if CONTAINER_ENGINE =~ 'podman' { "" } else { "-u $(id -u):$(id -g)" }
+_say_fn := 'say() { if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then printf "%b%s%b\n" "$1" "$2" "' + DEFAULT + '"; else printf "%s\n" "$2"; fi; }'
+_say := _say_fn + '; say'
+_confirm_fn := 'confirm() { [ "' + CONFIRM + '" = "yes" ] && return 0; printf "%s [y/N] " "$1"; read -r reply || reply=""; case "$reply" in [yY] | [yY][eE][sS]) return 0 ;; esac; echo "Aborted."; exit 1; }'
+_confirm := _confirm_fn + '; confirm'
+_vars := 'HELM_BIN=' + quote(HELM_BIN) + '; CHART=' + quote(CHART) + '; RELEASE=' + quote(RELEASE) + '; NAMESPACE=' + quote(NAMESPACE) + '; KUBE_CONTEXT=' + quote(KUBE_CONTEXT) + '; VALUES_FILES=' + quote(_VALUES_FILES) + '; HELM_CMD_TIMEOUT=' + quote(HELM_CMD_TIMEOUT)
+
+# Shared shell helpers:
+#   values_prepare   fills VALUES_ARGS with -f for VALUES_FILES, decrypting SOPS files into a private
+#                    temp dir that is wiped on exit (failures and Ctrl+C included)
+#   require_ctx      stops unless KUBE_CONTEXT is set (the current kubectl context is never used)
+#   banner           prints context=... namespace=... release=... to stderr
+#   hc ARGS...       runs HELM_BIN ARGS against KUBE_CONTEXT/NAMESPACE under `timeout HELM_CMD_TIMEOUT`
+# Decrypted values are never printed.
+_helm_fn := _say_fn + '; ' + _vars + '''
+
+    CLEANUP=()
+    trap 'rm -rf "${CLEANUP[@]}"' EXIT
+    trap 'exit 130' INT TERM
+    VALUES_ARGS=()
+    SOPS_ACTIVE=false
+    SOPS_TMP=""
+    SOPS_N=0
+    sops_env() {
+        if [ -n "${SOPS_AGE_KEY_FILE:-}" ]; then export SOPS_AGE_KEY_FILE="${SOPS_AGE_KEY_FILE/#\~/$HOME}"; fi
+        if [ -n "${SOPS_AGE_SSH_PRIVATE_KEY_FILE:-}" ]; then export SOPS_AGE_SSH_PRIVATE_KEY_FILE="${SOPS_AGE_SSH_PRIVATE_KEY_FILE/#\~/$HOME}"; fi
+    }
+    sops_is_encrypted() { grep -Eq '"sops"[[:space:]]*:|^sops:' "$1" 2>/dev/null; }
+    sops_detect() {
+        local f
+        if [ -n "$SOPS_VALUES_FILES" ]; then
+            for f in $SOPS_VALUES_FILES; do echo "$f"; done
+            return 0
+        fi
+        for f in *.sops.yaml *.sops.yml *.enc.yaml *.enc.yml secrets*.yaml secrets*.yml; do
+            if [ -f "$f" ] && sops_is_encrypted "$f"; then echo "$f"; fi
+        done | awk '!seen[$0]++'
+    }
+    sops_fail() {
+        if [ "$SOPS_DECRYPT" = "true" ]; then
+            say '\033[0;31m' "SOPS: $1" >&2
+            exit 1
+        fi
+        say '\033[0;33m' "SOPS: $1, continuing without it (SOPS_DECRYPT=auto)" >&2
+    }
+    sops_add() {
+        local f="$1" name
+        if [ ! -f "$f" ]; then
+            sops_fail "$f does not exist"
+            return 0
+        fi
+        if ! command -v sops >/dev/null 2>&1; then
+            sops_fail "sops is not installed, cannot decrypt $f"
+            return 0
+        fi
+        if [ -z "$SOPS_TMP" ]; then
+            if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+                SOPS_TMP=$(mktemp -d "$XDG_RUNTIME_DIR/xxjust-sops.XXXXXX")
+            else
+                SOPS_TMP=$(mktemp -d)
+            fi
+            chmod 700 "$SOPS_TMP"
+            CLEANUP+=("$SOPS_TMP")
+        fi
+        SOPS_N=$((SOPS_N + 1))
+        name="$SOPS_N-$(basename "$f")"
+        if (umask 077 && sops decrypt "$f" >"$SOPS_TMP/$name"); then
+            VALUES_ARGS+=(-f "$SOPS_TMP/$name")
+            SOPS_ACTIVE=true
+        else
+            rm -f "$SOPS_TMP/$name"
+            sops_fail "could not decrypt $f with the current key (check SOPS_AGE_KEY_FILE, SOPS_AGE_KEY or KMS access)"
+        fi
+    }
+    values_prepare() {
+        sops_env
+        local f listed=() found=()
+        read -ra listed <<<"$VALUES_FILES"
+        for f in "${listed[@]}"; do
+            if [ ! -f "$f" ]; then
+                say '\033[0;31m' "values file $f does not exist (VALUES_FILES)" >&2
+                exit 1
+            fi
+            if [ "$SOPS_DECRYPT" != "false" ] && sops_is_encrypted "$f"; then
+                sops_add "$f"
+            else
+                VALUES_ARGS+=(-f "$f")
+            fi
+        done
+        [ "$SOPS_DECRYPT" = "false" ] && return 0
+        mapfile -t found < <(sops_detect)
+        for f in "${found[@]}"; do
+            case " $VALUES_FILES " in *" $f "*) continue ;; esac
+            sops_add "$f"
+        done
+        if [ "$SOPS_DECRYPT" = "true" ] && [ "$SOPS_ACTIVE" = false ]; then
+            sops_fail "SOPS_DECRYPT=true but no encrypted values files were found"
+        fi
+    }
+    sops_render_warning() {
+        if [ "$SOPS_ACTIVE" = true ]; then
+            say '\033[0;33m' "Note: $1 holds the decrypted secrets in plain text. Don't commit or share it." >&2
+        fi
+    }
+    is_local_chart() { [ -f "$CHART/Chart.yaml" ]; }
+    need_local_chart() {
+        if ! is_local_chart; then
+            say '\033[0;31m' "CHART=$CHART is not a local chart directory (no Chart.yaml), this recipe needs one." >&2
+            exit 1
+        fi
+    }
+    require_ctx() {
+        if [ -z "$KUBE_CONTEXT" ]; then
+            say '\033[0;31m' "KUBE_CONTEXT is not set. Cluster recipes never fall back to the current kubectl context; set it explicitly, e.g. 'just KUBE_CONTEXT=kind-dev status' or KUBE_CONTEXT=... in .env." >&2
+            exit 1
+        fi
+        if command -v timeout >/dev/null 2>&1; then
+            TIMEOUT_BIN=timeout
+        elif command -v gtimeout >/dev/null 2>&1; then
+            TIMEOUT_BIN=gtimeout
+        else
+            say '\033[0;31m' "timeout (coreutils) is not installed; it guards every cluster call. On macOS: brew install coreutils" >&2
+            exit 1
+        fi
+    }
+    banner() { say '\033[0;33m' "context=$KUBE_CONTEXT namespace=$NAMESPACE release=$RELEASE" >&2; }
+    hc() {
+        local rc=0
+        "$TIMEOUT_BIN" "$HELM_CMD_TIMEOUT" "$HELM_BIN" "$@" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" || rc=$?
+        if [ "$rc" -eq 124 ]; then say '\033[0;31m' "$HELM_BIN $1 timed out after HELM_CMD_TIMEOUT=$HELM_CMD_TIMEOUT (is $KUBE_CONTEXT reachable?)" >&2; fi
+        return "$rc"
+    }
+    helm_major() { "$HELM_BIN" version --short 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\).*/\1/p'; }
+    has_diff() { "$HELM_BIN" plugin list 2>/dev/null | awk 'NR > 1 {print $1}' | grep -qx diff; }
+'''
+
+# List all recipes
+[default]
+[private]
+default:
+    @{{ just_executable() }} --justfile "{{ justfile() }}" --list --unsorted
+
+##########
+# Core
+##########
+
+# Build chart dependencies from Chart.lock (update them when there is no lock yet)
+[group('Core')]
+deps:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    need_local_chart
+    if [ -f "$CHART/Chart.lock" ]; then
+        say '{{ GREEN }}' "Building dependencies of $CHART from Chart.lock..."
+        "$HELM_BIN" dependency build "$CHART"
+    else
+        say '{{ YELLOW }}' "No Chart.lock in $CHART, running dependency update..."
+        "$HELM_BIN" dependency update "$CHART"
+    fi
+
+# Update chart dependencies and rewrite Chart.lock
+[group('Core')]
+deps-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    need_local_chart
+    say '{{ GREEN }}' "Updating dependencies of $CHART..."
+    "$HELM_BIN" dependency update "$CHART"
+
+# Lint the chart with the values files (helm lint --strict)
+[group('Core')]
+lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    values_prepare
+    say '{{ YELLOW }}' "Linting $CHART..." >&2
+    "$HELM_BIN" lint --strict "$CHART" "${VALUES_ARGS[@]}"
+
+# Render the manifests to stdout, or into a directory with OUT=dir
+[group('Core')]
+template:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    values_prepare
+    out="{{ OUT }}"
+    if [ -n "$out" ]; then
+        mkdir -p "$out"
+        "$HELM_BIN" template "$RELEASE" "$CHART" --namespace "$NAMESPACE" "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }} --output-dir "$out"
+        sops_render_warning "$out"
+        say '{{ GREEN }}' "Rendered into $out"
+    else
+        "$HELM_BIN" template "$RELEASE" "$CHART" --namespace "$NAMESPACE" "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
+        sops_render_warning "the rendered output"
+    fi
+
+# Show the justfile and helm versions
+[group('Core')]
+version:
+    @echo "xxJust helm justfile {{ JUST_VERSION }}"
+    {{ HELM_BIN }} version
+
+# Check required and optional local tools
+[group('Core')]
+req:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    fail=0
+    if ! command -v "$HELM_BIN" >/dev/null 2>&1; then
+        say '{{ RED }}' "missing: $HELM_BIN (Helm 3.8+ or 4.x, set HELM_BIN to use another binary)"
+        fail=1
+    else
+        min=3.8.0
+        ver=$("$HELM_BIN" version --short | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+        if [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n1)" = "$min" ]; then
+            say '{{ GREEN }}' "ok: $HELM_BIN $ver (>= $min)"
+        else
+            say '{{ RED }}' "too old: $HELM_BIN $ver (need >= $min)"
+            fail=1
+        fi
+    fi
+    if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+        say '{{ GREEN }}' "ok: timeout (guards cluster calls)"
+    else
+        say '{{ RED }}' "missing: timeout from coreutils (guards cluster calls)"
+        fail=1
+    fi
+    if command -v "{{ CONTAINER_ENGINE }}" >/dev/null 2>&1; then
+        say '{{ GREEN }}' "ok: {{ CONTAINER_ENGINE }} (container engine)"
+    else
+        say '{{ RED }}' "missing: {{ CONTAINER_ENGINE }} (needed by kubeconform, trivy, checkov, docs)"
+        fail=1
+    fi
+    if [ "$SOPS_DECRYPT" = "true" ]; then
+        if command -v sops >/dev/null 2>&1; then
+            say '{{ GREEN }}' "ok: sops (required by SOPS_DECRYPT=true)"
+        else
+            say '{{ RED }}' "missing: sops (required by SOPS_DECRYPT=true)"
+            fail=1
+        fi
+    fi
+    if command -v "$HELM_BIN" >/dev/null 2>&1 && has_diff; then
+        say '{{ GREEN }}' "found (optional): helm-diff plugin"
+    else
+        say '{{ YELLOW }}' "missing (optional): helm-diff plugin (https://github.com/databus23/helm-diff)"
+    fi
+    for tool in kubectl sops age curl; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "found (optional): $tool"
+        else
+            say '{{ YELLOW }}' "missing (optional): $tool"
+        fi
+    done
+    if [ -n "$KUBE_CONTEXT" ]; then
+        say '{{ GREEN }}' "KUBE_CONTEXT=$KUBE_CONTEXT"
+    else
+        say '{{ YELLOW }}' "KUBE_CONTEXT is not set (cluster recipes will refuse to run)"
+    fi
+    exit "$fail"
+
+##########
+# Release
+##########
+
+# Show what install would change (helm-diff plugin)
+[group('Release')]
+diff:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    if ! has_diff; then
+        say '{{ RED }}' "The helm-diff plugin is not installed: $HELM_BIN plugin install https://github.com/databus23/helm-diff" >&2
+        say '{{ RED }}' "(Helm 4 also needs --verify=false, the plugin is not signed)" >&2
+        exit 1
+    fi
+    values_prepare
+    banner
+    hc diff upgrade --install "$RELEASE" "$CHART" "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
+
+# Server-side dry run of the install (upgrade --install --dry-run=server)
+[group('Release')]
+dry-run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    values_prepare
+    banner
+    hc upgrade --install "$RELEASE" "$CHART" --dry-run=server "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
+    sops_render_warning "the dry-run output"
+
+# Install or upgrade the release: diff (if helm-diff is there), confirm, then upgrade --install --wait with rollback on failure
+[group('Release')]
+install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    {{ _confirm_fn }}
+    require_ctx
+    values_prepare
+    banner
+    if has_diff; then
+        say '{{ YELLOW }}' "Changes:"
+        hc diff upgrade --install "$RELEASE" "$CHART" "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
+    else
+        say '{{ YELLOW }}' "Install the helm-diff plugin to see the changes before they are applied."
+    fi
+    confirm "Install/upgrade $RELEASE in namespace $NAMESPACE on context $KUBE_CONTEXT?"
+    if [ "$(helm_major)" -ge 4 ] 2>/dev/null; then rollback=--rollback-on-failure; else rollback=--atomic; fi
+    banner
+    hc upgrade --install "$RELEASE" "$CHART" --create-namespace --wait "$rollback" --timeout {{ HELM_TIMEOUT }} "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }}
+    say '{{ GREEN }}' "Release $RELEASE is deployed."
+
+# Roll back to a revision (default: the previous one): just rollback [REV]
+[group('Release')]
+rollback REV="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    {{ _confirm_fn }}
+    require_ctx
+    rev="${1:-}"
+    banner
+    confirm "Roll back $RELEASE in namespace $NAMESPACE on context $KUBE_CONTEXT to ${rev:-the previous revision}?"
+    if [ -n "$rev" ]; then
+        hc rollback "$RELEASE" "$rev" --wait --timeout {{ HELM_TIMEOUT }}
+    else
+        hc rollback "$RELEASE" --wait --timeout {{ HELM_TIMEOUT }}
+    fi
+
+# Uninstall the release
+[group('Release')]
+uninstall:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    {{ _confirm_fn }}
+    require_ctx
+    banner
+    confirm "Uninstall $RELEASE from namespace $NAMESPACE on context $KUBE_CONTEXT?"
+    hc uninstall "$RELEASE" --wait --timeout {{ HELM_TIMEOUT }}
+
+# Show the release status
+[group('Release')]
+status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    hc status "$RELEASE"
+
+# Show the release history
+[group('Release')]
+history:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    hc history "$RELEASE"
+
+# Show the values of the deployed release (may include secrets)
+[group('Release')]
+values:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    hc get values "$RELEASE"
+
+# Show the manifest of the deployed release
+[group('Release')]
+manifest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    hc get manifest "$RELEASE"
+
+# Run the chart's tests (helm test)
+[group('Release')]
+test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    require_ctx
+    banner
+    hc test "$RELEASE" --logs --timeout {{ HELM_TIMEOUT }}
+
+##########
+# Secrets (SOPS)
+##########
+
+# List detected encrypted values files and whether the current key can decrypt them
+[group('Secrets (SOPS)')]
+sops-files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    sops_env
+    mapfile -t files < <(sops_detect)
+    for f in $VALUES_FILES; do
+        if sops_is_encrypted "$f" && ! printf '%s\n' "${files[@]}" | grep -qxF "$f"; then files+=("$f"); fi
+    done
+    if [ "${#files[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "No encrypted values files found."
+        exit 0
+    fi
+    have_sops=false
+    if command -v sops >/dev/null 2>&1; then have_sops=true; fi
+    for f in "${files[@]}"; do
+        if [ "$have_sops" = false ]; then
+            say '{{ YELLOW }}' "$f: sops is not installed"
+        elif sops decrypt "$f" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "$f: ok"
+        else
+            say '{{ RED }}' "$f: cannot decrypt with the current key"
+        fi
+    done
+
+# Fail if sops is missing or any detected file cannot be decrypted
+[group('Secrets (SOPS)')]
+sops-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    sops_env
+    command -v sops >/dev/null 2>&1 || { say '{{ RED }}' "sops is not installed: https://github.com/getsops/sops" >&2; exit 1; }
+    mapfile -t files < <(sops_detect)
+    for f in $VALUES_FILES; do
+        if sops_is_encrypted "$f" && ! printf '%s\n' "${files[@]}" | grep -qxF "$f"; then files+=("$f"); fi
+    done
+    if [ "${#files[@]}" -eq 0 ]; then
+        say '{{ YELLOW }}' "No encrypted files found."
+        exit 0
+    fi
+    fail=0
+    for f in "${files[@]}"; do
+        if sops decrypt "$f" >/dev/null 2>&1; then
+            say '{{ GREEN }}' "ok: $f"
+        else
+            say '{{ RED }}' "cannot decrypt: $f" >&2
+            fail=1
+        fi
+    done
+    exit "$fail"
+
+# Edit an encrypted file in $EDITOR: just sops-edit FILE
+[group('Secrets (SOPS)')]
+sops-edit FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    sops_env
+    sops edit "$1"
+
+# Encrypt a file in place with the .sops.yaml creation rules: just sops-encrypt FILE
+[group('Secrets (SOPS)')]
+sops-encrypt FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    sops_env
+    f="$1"
+    [ -f "$f" ] || { say '{{ RED }}' "$f does not exist" >&2; exit 1; }
+    if sops_is_encrypted "$f"; then
+        say '{{ RED }}' "$f is already encrypted, use 'just sops-edit $f'" >&2
+        exit 1
+    fi
+    has_rules=false
+    dir=$(cd "$(dirname "$f")" && pwd)
+    while :; do
+        if [ -f "$dir/.sops.yaml" ] || [ -f "$dir/.sops.yml" ]; then
+            has_rules=true
+            break
+        fi
+        [ "$dir" = "/" ] && break
+        dir=$(dirname "$dir")
+    done
+    if [ "$has_rules" = false ] && [ -z "${SOPS_AGE_RECIPIENTS:-}${SOPS_PGP_FP:-}${SOPS_KMS_ARN:-}${SOPS_GCP_KMS_IDS:-}${SOPS_AZURE_KEYVAULT_URLS:-}${SOPS_HC_VAULT_URIS:-}" ]; then
+        say '{{ RED }}' "No .sops.yaml creation rules found and no key set (e.g. SOPS_AGE_RECIPIENTS). See https://getsops.io/docs/#using-sopsyaml-conf-to-select-kms-pgp-and-age-for-new-files" >&2
+        exit 1
+    fi
+    sops encrypt -i "$f"
+    say '{{ GREEN }}' "Encrypted $f"
+
+# Print a decrypted file to stdout, never to disk: just sops-decrypt FILE
+[group('Secrets (SOPS)')]
+sops-decrypt FILE:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    {{ _confirm_fn }}
+    sops_env
+    confirm "Print the decrypted contents of $1 to the terminal?"
+    sops decrypt "$1"
+
+##########
+# Quality & Security
+##########
+
+# Validate the rendered manifests with kubeconform (-strict, CRDs without a schema are skipped)
+[group('Quality & Security')]
+kubeconform:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    values_prepare
+    say '{{ YELLOW }}' "Validating rendered manifests against Kubernetes {{ KUBECONFORM_K8S_VERSION }}..." >&2
+    "$HELM_BIN" template "$RELEASE" "$CHART" --namespace "$NAMESPACE" "${VALUES_ARGS[@]}" {{ HELM_MORE_ARGS }} |
+        {{ _RUN }} -i {{ KUBECONFORM_IMAGE }} -strict -summary -ignore-missing-schemas -kubernetes-version {{ KUBECONFORM_K8S_VERSION }}
+
+# Scan the chart for misconfigurations with trivy
+[group('Quality & Security')]
+trivy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    need_local_chart
+    say '{{ YELLOW }}' "Running trivy config on $CHART..."
+    {{ _RUN }} -v "{{ TRIVY_CACHE_VOLUME }}:/root/.cache/trivy" -v "$(cd "$CHART" && pwd):/src:ro" {{ TRIVY_IMAGE }} config /src
+
+# Scan the chart with checkov (--framework helm)
+[group('Quality & Security')]
+checkov:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    need_local_chart
+    say '{{ YELLOW }}' "Running checkov on $CHART..."
+    {{ _RUN }} -v "$(cd "$CHART" && pwd):/src:ro" {{ CHECKOV_IMAGE }} -d /src --framework helm
+
+# lint + kubeconform + trivy
+[group('Quality & Security')]
+scan: lint kubeconform trivy
+
+##########
+# Package
+##########
+
+# Package the chart into dist/
+[group('Package')]
+package:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    need_local_chart
+    mkdir -p dist
+    "$HELM_BIN" package "$CHART" --destination dist
+
+# Push the packaged charts in dist/ to oci://CHART_REGISTRY
+[group('Package')]
+push:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    registry="{{ CHART_REGISTRY }}"
+    registry="${registry#oci://}"
+    [ -n "$registry" ] || { say '{{ RED }}' "Set CHART_REGISTRY, e.g. CHART_REGISTRY=ghcr.io/me/charts" >&2; exit 1; }
+    shopt -s nullglob
+    pkgs=(dist/*.tgz)
+    [ "${#pkgs[@]}" -gt 0 ] || { say '{{ RED }}' "No packages in dist/, run 'just package' first." >&2; exit 1; }
+    for pkg in "${pkgs[@]}"; do
+        say '{{ YELLOW }}' "Pushing $pkg to oci://$registry..."
+        "$HELM_BIN" push "$pkg" "oci://$registry" {{ HELM_REGISTRY_ARGS }}
+    done
+
+# Log in to the CHART_REGISTRY host (helm registry login)
+[group('Package')]
+registry-login:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    registry="{{ CHART_REGISTRY }}"
+    registry="${registry#oci://}"
+    [ -n "$registry" ] || { say '{{ RED }}' "Set CHART_REGISTRY, e.g. CHART_REGISTRY=ghcr.io/me/charts" >&2; exit 1; }
+    "$HELM_BIN" registry login "${registry%%/*}" {{ HELM_REGISTRY_ARGS }}
+
+##########
+# Docs
+##########
+
+# Generate the chart README.md with helm-docs
+[group('Docs')]
+docs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    need_local_chart
+    say '{{ YELLOW }}' "Generating README.md for $CHART with helm-docs..."
+    {{ _RUN }} {{ _USER }} -v "$(cd "$CHART" && pwd):/helm-docs" -w /helm-docs {{ HELMDOCS_IMAGE }}
+
+##########
+# Maintenance
+##########
+
+# Fast local gate: lint + kubeconform
+[group('Maintenance')]
+pre-commit: lint kubeconform
+
+# Install a git pre-commit hook that runs `just pre-commit` (CONFIRM=yes overwrites an existing hook)
+[group('Maintenance')]
+hook-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || { say '{{ RED }}' "Not inside a git repository." >&2; exit 1; }
+    hooks=$(git rev-parse --path-format=absolute --git-path hooks 2>/dev/null || echo "$root/.git/hooks")
+    hook="$hooks/pre-commit"
+    justfile="{{ justfile() }}"
+    rel="${justfile#"$root"/}"
+    if [ -e "$hook" ] && [ "{{ CONFIRM }}" != "yes" ]; then
+        say '{{ RED }}' "$hook already exists. Run with CONFIRM=yes to overwrite it." >&2
+        exit 1
+    fi
+    mkdir -p "$hooks"
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# Installed by xxJust helm justfile (just hook-install)'
+        echo 'set -euo pipefail'
+        echo 'cd "$(git rev-parse --show-toplevel)"'
+        printf 'exec just --justfile %q pre-commit\n' "$rel"
+    } >"$hook"
+    chmod +x "$hook"
+    say '{{ GREEN }}' "Installed $hook (runs: just --justfile $rel pre-commit)"
+
+# Remove dist/, the OUT dir and, with CLEAN_DEPS=yes, charts/*.tgz
+[group('Maintenance')]
+clean:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _helm_fn }}
+    {{ _confirm_fn }}
+    out="{{ OUT }}"
+    paths=(dist)
+    if [ -n "$out" ]; then
+        case "$(cd "$out" 2>/dev/null && pwd || echo "$out")" in
+            / | "$HOME" | "$PWD" | "$(cd "$CHART" 2>/dev/null && pwd)")
+                say '{{ RED }}' "Refusing to remove OUT=$out" >&2
+                exit 1
+                ;;
+        esac
+        paths+=("$out")
+    fi
+    if [ "{{ CLEAN_DEPS }}" = "yes" ]; then
+        shopt -s nullglob
+        paths+=("$CHART"/charts/*.tgz)
+    fi
+    confirm "Remove ${paths[*]}?"
+    rm -rf "${paths[@]}"
+
+# Update this justfile (or the file it is imported from) to the latest release, checksum verified
+[group('Maintenance')]
+update-self:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    fail() {
+        say '{{ RED }}' "$1, not updating." >&2
+        exit 1
+    }
+    target="{{ source_file() }}"
+    asset="{{ _ASSET }}"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    dl() { curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$2" "$1"; }
+    case "{{ UPDATE_CHANNEL }}" in
+        release)
+            base="{{ JUST_RELEASE_URL }}"
+            say '{{ YELLOW }}' "Fetching $base/$asset..."
+            dl "$base/$asset" "$tmp/$asset" || fail "Download of $asset failed"
+            dl "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "SHA256SUMS is missing from the release"
+            line=$(awk -v a="$asset" '$2 == a || $2 == "*" a' "$tmp/SHA256SUMS" | head -n1)
+            [ -n "$line" ] || fail "SHA256SUMS has no entry for $asset"
+            if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi
+            (cd "$tmp" && printf '%s\n' "$line" | "${sum[@]}" -c --status -) || fail "Checksum mismatch for $asset"
+            say '{{ GREEN }}' "Checksum ok."
+            ;;
+        master)
+            say '{{ YELLOW }}' "UPDATE_CHANNEL=master: fetching {{ JUST_REPOSITORY }} without checksum verification."
+            dl "{{ JUST_REPOSITORY }}" "$tmp/$asset" || fail "Download failed"
+            ;;
+        *)
+            fail "UPDATE_CHANNEL must be release or master (got '{{ UPDATE_CHANNEL }}')"
+            ;;
+    esac
+    getver() { grep '^JUST_VERSION := ' "$1" | head -n1 | sed 's/.*:= *"\(.*\)"/\1/'; }
+    new=$(getver "$tmp/$asset" || true)
+    if [ ! -s "$tmp/$asset" ] || [ -z "$new" ]; then
+        fail "Download is empty or has no JUST_VERSION line"
+    fi
+    cur=$(getver "$target" || true)
+    echo "Current version: ${cur:-unknown} ($target)"
+    echo "Latest version:  $new"
+    if [ "$cur" != "$new" ] && [ "$(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -n1)" = "$new" ]; then
+        cat "$tmp/$asset" >"$target"
+        say '{{ GREEN }}' "Updated $target to $new."
+    else
+        say '{{ GREEN }}' "Already up to date."
+    fi
+
+# List all recipes
+[group('Maintenance')]
+help:
+    @{{ just_executable() }} --justfile "{{ justfile() }}" --list --unsorted
