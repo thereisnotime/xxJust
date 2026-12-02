@@ -1,0 +1,33 @@
+# Hooks for the pre-commit framework (https://pre-commit.com). Each one runs the `pre-commit`
+# recipe of a justfile that is already in your repo, so just and your container engine must be
+# installed. By default they run the justfile in the repo root; point them at another one with
+# `args: [--justfile, path/to/justfile, pre-commit]`.
+- id: xxjust-terraform
+  name: xxJust terraform (fmt-check, validate, tflint, trivy)
+  description: Runs `just pre-commit` from the terraform justfile.
+  entry: just
+  args: [pre-commit]
+  language: system
+  files: \.(tf|tofu|tfvars|tftest\.hcl|hcl)$
+  pass_filenames: false
+  require_serial: true
+
+- id: xxjust-docker
+  name: xxJust docker (hadolint)
+  description: Runs `just pre-commit` from the docker justfile.
+  entry: just
+  args: [pre-commit]
+  language: system
+  files: (^|/)(Dockerfile|Containerfile)[^/]*$|\.(dockerfile|containerfile)$
+  pass_filenames: false
+  require_serial: true
+
+- id: xxjust-helm
+  name: xxJust helm (lint, kubeconform)
+  description: Runs `just pre-commit` from the helm justfile.
+  entry: just
+  args: [pre-commit]
+  language: system
+  files: (^|/)(Chart\.(yaml|lock)|values[^/]*\.ya?ml|\.helmignore)$|/templates/
+  pass_filenames: false
+  require_serial: true
