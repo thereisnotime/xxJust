@@ -5,7 +5,13 @@
 
 # Live updates (see `just update-self`)
 JUST_REPOSITORY := env("JUST_REPOSITORY", "https://raw.githubusercontent.com/thereisnotime/xxJust/master/docker/justfile")
-JUST_VERSION := "2.0.0"
+JUST_VERSION := "2.1.0"
+
+# release = verified GitHub release asset (default), master = raw file from master, no checksum
+UPDATE_CHANNEL := env("UPDATE_CHANNEL", "release")
+
+# Where update-self downloads the release asset and SHA256SUMS from
+JUST_RELEASE_URL := env("JUST_RELEASE_URL", "https://github.com/thereisnotime/xxJust/releases/latest/download")
 
 # Load .env if it exists. Every variable below can be overridden from the
 # environment, from .env or on the command line (`just IMAGE_TAG=dev build`).
@@ -28,6 +34,12 @@ PLATFORMS := env("PLATFORMS", "linux/amd64,linux/arm64")
 GIT_SHA := env("GIT_SHA", `git rev-parse --short HEAD 2>/dev/null || true`)
 COMPOSE_FILE := env("COMPOSE_FILE", "compose.yaml")
 
+# Extra flags for run, build-run and shell, e.g. "-p 8080:80 -e FOO=bar -v ./data:/data"
+RUN_ARGS := env("RUN_ARGS", "")
+
+# false adds --tls-verify=false to podman login/push/pull (local registries without TLS). Ignored by docker.
+REGISTRY_TLS_VERIFY := env("REGISTRY_TLS_VERIFY", "true")
+
 # Name of the running container used by `run` and `exec`
 CONTAINER_NAME := env("CONTAINER_NAME", IMAGE_NAME)
 
@@ -47,6 +59,9 @@ TRIVY_IMAGE := env("TRIVY_IMAGE", "docker.io/aquasec/trivy:0.77.0")
 DIVE_IMAGE := env("DIVE_IMAGE", "docker.io/wagoodman/dive:v0.13")
 MEGALINTER_IMAGE := env("MEGALINTER_IMAGE", "ghcr.io/oxsecurity/megalinter:v10")
 
+# Named volume that keeps the trivy DB between runs (`just cache-clean` removes it)
+TRIVY_CACHE_VOLUME := env("TRIVY_CACHE_VOLUME", "xx-trivy-cache")
+
 # Colors. They are dropped at print time when NO_COLOR is set or stdout is not a terminal.
 GREEN := '\033[0;32m'
 YELLOW := '\033[0;33m'
@@ -58,11 +73,12 @@ IMAGE := IMAGE_NAME + ":" + IMAGE_TAG
 IMAGE_REF := REGISTRY + "/" + IMAGE_NAME + ":" + IMAGE_TAG
 
 # Internal helpers
+_ASSET := "docker.justfile"
 _IS_PODMAN := if CONTAINER_ENGINE =~ 'podman' { "true" } else { "false" }
 _RUN := CONTAINER_ENGINE + " run --rm --security-opt label=disable"
+_TRIVY_CACHE := "-v " + TRIVY_CACHE_VOLUME + ":/root/.cache/trivy"
+_TLS := if _IS_PODMAN == "true" { if REGISTRY_TLS_VERIFY == "false" { " --tls-verify=false" } else { "" } } else { "" }
 
-# docker runs tools as root, so files they write would end up owned by root. Rootless podman maps root to you.
-_USER := if _IS_PODMAN == "true" { "" } else { "-u $(id -u):$(id -g)" }
 _say_fn := 'say() { if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then printf "%b%s%b\n" "$1" "$2" "' + DEFAULT + '"; else printf "%s\n" "$2"; fi; }'
 _say := _say_fn + '; say'
 _confirm_fn := 'confirm() { [ "' + CONFIRM + '" = "yes" ] && return 0; printf "%s [y/N] " "$1"; read -r reply || reply=""; case "$reply" in [yY] | [yY][eE][sS]) return 0 ;; esac; echo "Aborted."; exit 1; }'
@@ -124,20 +140,20 @@ all: lint build test scan
 # Run
 ##########
 
-# Run the image (args are passed to the container): just run [CMD...]
+# Run the image with RUN_ARGS (args are passed to the container): just run [CMD...]
 [group('Run')]
 run *CMD:
-    {{ CONTAINER_ENGINE }} run --rm -i $([ -t 0 ] && echo -t) --name "{{ CONTAINER_NAME }}" "{{ IMAGE }}" "$@"
+    {{ CONTAINER_ENGINE }} run --rm -i $([ -t 0 ] && echo -t) --name "{{ CONTAINER_NAME }}" {{ RUN_ARGS }} "{{ IMAGE }}" "$@"
 
-# Build, then run: just build-run [CMD...]
+# Build, then run with RUN_ARGS: just build-run [CMD...]
 [group('Run')]
 build-run *CMD: build
-    {{ CONTAINER_ENGINE }} run --rm -i $([ -t 0 ] && echo -t) --name "{{ CONTAINER_NAME }}" "{{ IMAGE }}" "$@"
+    {{ CONTAINER_ENGINE }} run --rm -i $([ -t 0 ] && echo -t) --name "{{ CONTAINER_NAME }}" {{ RUN_ARGS }} "{{ IMAGE }}" "$@"
 
 # Open a shell in a new container from the image
 [group('Run')]
 shell:
-    {{ CONTAINER_ENGINE }} run --rm -it --entrypoint sh "{{ IMAGE }}"
+    {{ CONTAINER_ENGINE }} run --rm -it {{ RUN_ARGS }} --entrypoint sh "{{ IMAGE }}"
 
 # Exec into the running CONTAINER_NAME container: just exec [CMD...] (default sh)
 [group('Run')]
@@ -154,7 +170,7 @@ exec *CMD:
 # Log in to REGISTRY
 [group('Registry')]
 login:
-    {{ CONTAINER_ENGINE }} login "{{ replace_regex(REGISTRY, "/.*", "") }}"
+    {{ CONTAINER_ENGINE }} login{{ _TLS }} "{{ replace_regex(REGISTRY, "/.*", "") }}"
 
 # Tag the local image as REGISTRY/IMAGE_NAME (IMAGE_TAG and git SHA)
 [group('Registry')]
@@ -166,13 +182,13 @@ tag:
 [group('Registry')]
 push: tag
     @{{ _say }} '{{ YELLOW }}' "Pushing {{ IMAGE_REF }}..."
-    {{ CONTAINER_ENGINE }} push "{{ IMAGE_REF }}"
-    {{ if GIT_SHA != "" { CONTAINER_ENGINE + " push '" + REGISTRY + "/" + IMAGE_NAME + ":" + GIT_SHA + "'" } else { "true" } }}
+    {{ CONTAINER_ENGINE }} push{{ _TLS }} "{{ IMAGE_REF }}"
+    {{ if GIT_SHA != "" { CONTAINER_ENGINE + " push" + _TLS + " '" + REGISTRY + "/" + IMAGE_NAME + ":" + GIT_SHA + "'" } else { "true" } }}
 
 # Pull IMAGE_REF and tag it locally
 [group('Registry')]
 pull:
-    {{ CONTAINER_ENGINE }} pull "{{ IMAGE_REF }}"
+    {{ CONTAINER_ENGINE }} pull{{ _TLS }} "{{ IMAGE_REF }}"
     {{ CONTAINER_ENGINE }} tag "{{ IMAGE_REF }}" "{{ IMAGE }}"
 
 ##########
@@ -222,14 +238,18 @@ trivy:
     if [ "{{ _IS_PODMAN }}" = "true" ]; then
         {{ _save_fn }}
         save_image
-        {{ _RUN }} -v "$tmpdir:/input:ro" {{ TRIVY_IMAGE }} image --input /input/image.tar
+        {{ _RUN }} {{ _TRIVY_CACHE }} -v "$tmpdir:/input:ro" {{ TRIVY_IMAGE }} image --input /input/image.tar
     else
-        {{ _RUN }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" {{ TRIVY_IMAGE }} image "{{ IMAGE }}"
+        {{ _RUN }} {{ _TRIVY_CACHE }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" {{ TRIVY_IMAGE }} image "{{ IMAGE }}"
     fi
 
 # Same as trivy
 [group('Quality & Security')]
 scan: trivy
+
+# Fast local gate for git hooks: lint (hadolint)
+[group('Quality & Security')]
+pre-commit: lint
 
 # Write a CycloneDX SBOM of the image to sbom.cdx.json
 [group('Quality & Security')]
@@ -241,9 +261,9 @@ sbom:
     if [ "{{ _IS_PODMAN }}" = "true" ]; then
         {{ _save_fn }}
         save_image
-        {{ _RUN }} -v "$tmpdir:/input:ro" -v "$PWD:/out" {{ TRIVY_IMAGE }} image --format cyclonedx --output /out/sbom.cdx.json --input /input/image.tar
+        {{ _RUN }} {{ _TRIVY_CACHE }} -v "$tmpdir:/input:ro" {{ TRIVY_IMAGE }} image --format cyclonedx --input /input/image.tar >sbom.cdx.json
     else
-        {{ _RUN }} {{ _USER }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" -v "$PWD:/out" {{ TRIVY_IMAGE }} image --format cyclonedx --output /out/sbom.cdx.json "{{ IMAGE }}"
+        {{ _RUN }} {{ _TRIVY_CACHE }} -v "{{ CONTAINER_SOCK }}:/var/run/docker.sock" {{ TRIVY_IMAGE }} image --format cyclonedx "{{ IMAGE }}" >sbom.cdx.json
     fi
     say '{{ GREEN }}' "SBOM written to sbom.cdx.json"
 
@@ -353,6 +373,50 @@ req:
     done
     exit "$fail"
 
+# Remove the trivy cache volume (TRIVY_CACHE_VOLUME)
+[group('Maintenance')]
+cache-clean:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    {{ _confirm_fn }}
+    if ! {{ CONTAINER_ENGINE }} volume inspect "{{ TRIVY_CACHE_VOLUME }}" >/dev/null 2>&1; then
+        say '{{ GREEN }}' "No {{ TRIVY_CACHE_VOLUME }} volume, nothing to do."
+        exit 0
+    fi
+    confirm "Remove the {{ CONTAINER_ENGINE }} volume {{ TRIVY_CACHE_VOLUME }} (trivy DB cache)?"
+    {{ CONTAINER_ENGINE }} volume rm "{{ TRIVY_CACHE_VOLUME }}"
+    say '{{ GREEN }}' "Removed {{ TRIVY_CACHE_VOLUME }}."
+
+# Install a git pre-commit hook that runs `just pre-commit` with this justfile
+[group('Maintenance')]
+hook-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ _say_fn }}
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || { say '{{ RED }}' "Not inside a git repository." >&2; exit 1; }
+    hook=$(git rev-parse --path-format=absolute --git-path hooks/pre-commit)
+    justfile="{{ justfile() }}"
+    rel="${justfile#"$root"/}"
+    if [ -e "$hook" ] && [ "{{ CONFIRM }}" != "yes" ]; then
+        say '{{ RED }}' "$hook already exists. Re-run with CONFIRM=yes to overwrite it." >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$hook")"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "# Installed by xxJust (just hook-install). Runs the pre-commit recipe of $rel."
+        echo 'set -euo pipefail'
+        echo 'root=$(git rev-parse --show-toplevel)'
+        if [ "$rel" = "$justfile" ]; then
+            printf 'exec "${JUST:-just}" --justfile %q pre-commit\n' "$justfile"
+        else
+            printf 'exec "${JUST:-just}" --justfile "$root/%s" pre-commit\n' "$rel"
+        fi
+    } >"$hook"
+    chmod +x "$hook"
+    say '{{ GREEN }}' "Installed $hook (runs 'just --justfile $rel pre-commit')."
+
 # Update this justfile (or the file it is imported from) to the latest release
 [group('Maintenance')]
 update-self:
@@ -360,10 +424,37 @@ update-self:
     set -euo pipefail
     {{ _say_fn }}
     target="{{ source_file() }}"
-    tmp=$(mktemp)
-    trap 'rm -f "$tmp"' EXIT
-    say '{{ YELLOW }}' "Fetching {{ JUST_REPOSITORY }}..."
-    curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$tmp" "{{ JUST_REPOSITORY }}"
+    asset="{{ _ASSET }}"
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+    tmp="$tmpdir/$asset"
+    fetch() { curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$2" "$1"; }
+    case "{{ UPDATE_CHANNEL }}" in
+        release)
+            say '{{ YELLOW }}' "Fetching $asset and SHA256SUMS from {{ JUST_RELEASE_URL }}..."
+            fetch "{{ JUST_RELEASE_URL }}/$asset" "$tmp" || { say '{{ RED }}' "Could not download $asset, not updating." >&2; exit 1; }
+            fetch "{{ JUST_RELEASE_URL }}/SHA256SUMS" "$tmpdir/SHA256SUMS" || { say '{{ RED }}' "Could not download SHA256SUMS, not updating." >&2; exit 1; }
+            line=$(grep -E "^[0-9a-fA-F]{64}  \*?$asset\$" "$tmpdir/SHA256SUMS" | head -n1 || true)
+            if [ -z "$line" ]; then
+                say '{{ RED }}' "SHA256SUMS has no entry for $asset, not updating." >&2
+                exit 1
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi
+            if ! (cd "$tmpdir" && printf '%s\n' "$line" | "${sum[@]}" -c - >/dev/null 2>&1); then
+                say '{{ RED }}' "Checksum mismatch for $asset, not updating." >&2
+                exit 1
+            fi
+            say '{{ GREEN }}' "Checksum OK."
+            ;;
+        master)
+            say '{{ YELLOW }}' "UPDATE_CHANNEL=master: fetching the unreleased file from {{ JUST_REPOSITORY }} (no checksum)."
+            fetch "{{ JUST_REPOSITORY }}" "$tmp"
+            ;;
+        *)
+            say '{{ RED }}' "UPDATE_CHANNEL must be release or master, not '{{ UPDATE_CHANNEL }}'." >&2
+            exit 1
+            ;;
+    esac
     getver() { grep '^JUST_VERSION := ' "$1" | head -n1 | sed 's/.*:= *"\(.*\)"/\1/'; }
     new=$(getver "$tmp" || true)
     if [ ! -s "$tmp" ] || [ -z "$new" ]; then

@@ -1,0 +1,14 @@
+# Compose fixture for the up/ps/logs/down smoke test. Uses the image `just build` makes
+# (IMAGE_NAME=xxjust-test), keeps it running and reports healthy once `hello` works.
+name: xxjust-test
+
+services:
+  hello:
+    image: xxjust-test:latest
+    pull_policy: never
+    command: ["sh", "-c", "hello && exec sleep 300"]
+    healthcheck:
+      test: ["CMD", "hello"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
