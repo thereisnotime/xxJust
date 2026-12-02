@@ -33,13 +33,13 @@ j fmt-check
 j validate
 j plan
 [ -f tfplan ] || fail "plan did not write tfplan"
-j plan-md | grep -q '^| create | `terraform_data.network` |$' || fail "plan-md did not list terraform_data.network"
+j plan-md | grep '^| create | `terraform_data.network` |$' >/dev/null || fail "plan-md did not list terraform_data.network"
 j apply
 [ ! -f tfplan ] || fail "apply did not remove tfplan"
-j output | grep -q '10.0.0.0/16' || fail "unexpected output"
-j state | grep -q terraform_data.network || fail "state is missing terraform_data.network"
-j ws | grep -q default || fail "workspace list failed"
-j unlock | grep -q 'No lock found' || fail "unlock found a lock that is not there"
+j output | grep '10.0.0.0/16' >/dev/null || fail "unexpected output"
+j state | grep terraform_data.network >/dev/null || fail "state is missing terraform_data.network"
+j ws | grep default >/dev/null || fail "workspace list failed"
+j unlock | grep 'No lock found' >/dev/null || fail "unlock found a lock that is not there"
 j plan-destroy
 j apply
 [ -z "$(terragrunt run -- state list)" ] || fail "state not empty after destroy"
@@ -54,7 +54,7 @@ grep -q 'CONFIRM=yes' refused.log || fail "no CONFIRM hint"
 if CONFIRM=yes j run-all apply </dev/null >noinput.log 2>&1; then fail "run-all apply did not ask"; fi
 [ -z "$(cd network && terragrunt run -- state list 2>/dev/null)" ] || fail "run-all apply auto-approved"
 CONFIRM=yes TF_AUTO_APPROVE=true j run-all apply
-(cd app && terragrunt run -- output -raw placement) | grep -q 'app in 10.0.0.0/16' || fail "app did not get the network output"
+(cd app && terragrunt run -- output -raw placement) | grep 'app in 10.0.0.0/16' >/dev/null || fail "app did not get the network output"
 if j run-all destroy >refused.log 2>&1; then fail "run-all destroy ran without CONFIRM=yes"; fi
 CONFIRM=yes TF_AUTO_APPROVE=true j run-all destroy
 [ -z "$(cd app && terragrunt run -- state list)" ] || fail "app state not empty after run-all destroy"

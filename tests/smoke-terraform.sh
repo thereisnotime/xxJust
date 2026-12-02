@@ -45,8 +45,8 @@ j apply
 j output
 j ws-new smoke
 j ws-select default
-j ws | grep -q smoke || fail "workspace smoke missing"
-j state | grep -q terraform_data.hello || fail "state is missing terraform_data.hello"
+j ws | grep smoke >/dev/null || fail "workspace smoke missing"
+j state | grep terraform_data.hello >/dev/null || fail "state is missing terraform_data.hello"
 j state-show terraform_data.hello >/dev/null
 j taint terraform_data.hello
 j untaint terraform_data.hello
@@ -74,7 +74,7 @@ if command -v sops >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; the
     j sops-encrypt secrets.sops.tfvars
     grep -q 's3cr3t-from-sops' secrets.sops.tfvars && fail "secrets.sops.tfvars is not encrypted"
     if j sops-encrypt secrets.sops.tfvars 2>/dev/null; then fail "sops-encrypt accepted an encrypted file"; fi
-    j sops-files | grep -q 'secrets.sops.tfvars: ok' || fail "sops-files did not report ok"
+    j sops-files | grep 'secrets.sops.tfvars: ok' >/dev/null || fail "sops-files did not report ok"
     j sops-check
     j plan 2>&1 | tee plan.log
     if grep -q 's3cr3t-from-sops' plan.log; then fail "secret leaked into the plan output"; fi
@@ -84,7 +84,7 @@ if command -v sops >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; the
     if grep -q 's3cr3t-from-sops' plan.md; then fail "secret leaked into plan-md"; fi
     j apply
     [ "$("$TF_BIN" output -raw api_token)" = "s3cr3t-from-sops" ] || fail "api_token was not taken from secrets.sops.tfvars"
-    j sops-decrypt secrets.sops.tfvars | grep -q 's3cr3t-from-sops' || fail "sops-decrypt failed"
+    j sops-decrypt secrets.sops.tfvars | grep 's3cr3t-from-sops' >/dev/null || fail "sops-decrypt failed"
 
     step "SOPS encrypted dotenv (.env.sops)"
     printf 'TF_VAR_greeting=from-sops-dotenv\n' >.env.sops

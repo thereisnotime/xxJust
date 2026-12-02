@@ -64,7 +64,7 @@ stale_lock() {
 
 step "init against the http backend with $TF_BIN"
 j init
-j unlock | grep -q 'No lock found' || fail "unlock found a lock that is not there"
+j unlock | grep 'No lock found' >/dev/null || fail "unlock found a lock that is not there"
 
 step "unlock auto-detects a stale lock"
 stale_lock
@@ -84,6 +84,6 @@ CONFIRM=yes j unlock "$id"
 
 step "apply works again"
 TF_AUTO_APPROVE=true j apply
-j state | grep -q terraform_data.locked || fail "apply did not run after unlock"
+j state | grep terraform_data.locked >/dev/null || fail "apply did not run after unlock"
 
 printf '\nOK: unlock smoke test passed with %s\n' "$TF_BIN"
